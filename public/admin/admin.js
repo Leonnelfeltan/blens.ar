@@ -20,7 +20,7 @@ const todos = document.getElementById('todos');
 if (todos) todos.addEventListener('change', () => document.querySelectorAll('.sel').forEach(c => c.checked = todos.checked));
 const cliTabs = document.getElementById('cli-tabs');
 if (cliTabs) {
-  const tabIds = ['tab-resumen', 'tab-locaciones', 'tab-datos', 'tab-historial'];
+  const tabIds = ['tab-resumen', 'tab-datos', 'tab-historial'];
   const tabs = Array.from(cliTabs.querySelectorAll('.tab'));
   const panels = Array.from(document.querySelectorAll('.tab-panel'));
   const activarTab = id => {
@@ -485,91 +485,6 @@ if (presuForm) {
     }
     aviso(ios ? 'Tocá Compartir y luego “Agregar a inicio” para instalar el panel.' : 'Usá el menú del navegador para instalar esta app.');
   }));
-})();
-
-(function () {
-  const resync = document.querySelector('[data-push-resync]');
-  const delay = document.querySelector('[data-push-delay]');
-  if (!resync && !delay) return;
-  const diag = document.querySelector('[data-push-diag]');
-  const botonPush = document.querySelector('[data-push]');
-  const aviso = msg => {
-    let box = document.querySelector('.push-toast');
-    if (!box) {
-      box = document.createElement('div');
-      box.className = 'push-toast';
-      box.setAttribute('role', 'status');
-      document.body.appendChild(box);
-    }
-    box.textContent = msg;
-    box.hidden = false;
-    clearTimeout(box._timer);
-    box._timer = setTimeout(() => { box.hidden = true; }, 9000);
-  };
-  const diagnosticar = (info, ok) => {
-    const lineas = ['Dominio: ' + (info.host || '-'), 'HTTP: ' + (Number(info.status) || 0)];
-    if (info.response) lineas.push('Cuerpo: ' + String(info.response).slice(0, 240));
-    if (info.error) lineas.push('Error: ' + String(info.error).slice(0, 240));
-    if (info.message) lineas.push('Servidor: ' + String(info.message).slice(0, 240));
-    if (diag) { diag.textContent = lineas.join('\n'); diag.hidden = false; }
-    aviso(ok ? 'Push de prueba enviado a este dispositivo.' : 'No se pudo enviar. Mirá el diagnóstico.');
-  };
-  const fallar = err => {
-    const msg = err && err.message ? err.message : 'No se pudo sincronizar este dispositivo.';
-    if (diag) { diag.textContent = 'Error: ' + msg; diag.hidden = false; }
-    aviso(msg);
-  };
-  if (resync) resync.addEventListener('click', async e => {
-    e.stopPropagation();
-    const texto = resync.textContent;
-    resync.disabled = true;
-    resync.setAttribute('aria-busy', 'true');
-    resync.textContent = 'Sincronizando…';
-    try {
-      if (typeof window.blensPushResync !== 'function') throw new Error('No se pudo cargar el módulo de notificaciones.');
-      const info = await window.blensPushResync();
-      diagnosticar(info, info.ok);
-    } catch (err) { fallar(err); }
-    finally {
-      resync.disabled = false;
-      resync.removeAttribute('aria-busy');
-      resync.textContent = texto;
-    }
-  });
-  if (delay) delay.addEventListener('click', async e => {
-    e.stopPropagation();
-    const texto = delay.textContent;
-    delay.disabled = true;
-    delay.setAttribute('aria-busy', 'true');
-    delay.textContent = 'Enviando en 5s…';
-    aviso('Bloqueá el celu ahora: el aviso se envía desde el servidor en 5 segundos.');
-    try {
-      if (typeof window.blensPushEndpoint !== 'function') throw new Error('No se pudo cargar el módulo de notificaciones.');
-      const endpoint = await window.blensPushEndpoint();
-      if (!endpoint) throw new Error('No hay una suscripción activa. Primero sincronizá este celu.');
-      const token = botonPush && botonPush.dataset.pushToken ? botonPush.dataset.pushToken : '';
-      const res = await fetch('/api/push-test.php', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token, endpoint, delay: 5 }),
-      });
-      let json = {};
-      try { json = await res.json(); } catch (_) {}
-      diagnosticar({
-        ok: res.ok && json.ok !== false,
-        status: Number(json.status || 0),
-        host: json.host || endpoint,
-        response: String(json.response || ''),
-        error: String(json.error || ''),
-        message: String(json.message || ''),
-      }, res.ok && json.ok !== false);
-    } catch (err) { fallar(err); }
-    finally {
-      delay.disabled = false;
-      delay.removeAttribute('aria-busy');
-      delay.textContent = texto;
-    }
-  });
 })();
 
 (function () {

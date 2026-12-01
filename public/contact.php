@@ -20,7 +20,7 @@ function out(bool $ok, string $msg, int $code = 200): never {
     if ($ok) { header('Location: /?enviado=1#contacto', true, 303); exit; }
     http_response_code($code);
     header('Content-Type: text/html; charset=utf-8');
-    echo '<!doctype html><html lang="es-AR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>No pudimos enviar la consulta | blens.ar</title><link rel="stylesheet" href="/styles.css?v=27"></head><body><main class="err404"><h1>No pudimos enviar la consulta.</h1><p class="lead">' . htmlspecialchars($msg, ENT_QUOTES, 'UTF-8') . '</p><p><a class="btn" href="/#contacto">Volver al formulario</a></p></main></body></html>';
+    echo '<!doctype html><html lang="es-AR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>No pudimos enviar la consulta | blens.ar</title><link rel="stylesheet" href="/styles.css?v=28"></head><body><main class="err404"><h1>No pudimos enviar la consulta.</h1><p class="lead">' . htmlspecialchars($msg, ENT_QUOTES, 'UTF-8') . '</p><p><a class="btn" href="/#contacto">Volver al formulario</a></p></main></body></html>';
     exit;
 }
 function clean(string $k, int $max): string {
@@ -64,12 +64,7 @@ try {
     $ins = $pdo->prepare('INSERT INTO consultas (nombre, empresa, email, telefono, servicio, mensaje, ip) VALUES (?,?,?,?,?,?,?)');
     $ins->execute([$nombre, $empresa, $email, $telefono, $servicio, $mensaje, $ip]);
     $consultaId = (int)$pdo->lastInsertId();
-    blens_push_notify($pdo, 'admin', null, [
-        'title' => 'Nueva consulta · blens.ar',
-        'body' => trim(($empresa !== '' ? $empresa : $nombre) . ($servicio !== '' ? ' · ' . $servicio : '') . ': ' . mb_substr($mensaje, 0, 140)),
-        'url' => '/admin/consultas.php',
-        'tag' => 'blens-consulta-' . $consultaId,
-    ]);
+    blens_ntfy_consulta(['id' => $consultaId, 'nombre' => $nombre, 'empresa' => $empresa, 'email' => $email, 'telefono' => $telefono, 'servicio' => $servicio, 'mensaje' => $mensaje]);
 } catch (Throwable $e) {
     error_log('[blens contact] ' . $e->getMessage());
     out(false, 'No pudimos guardar tu consulta. Escribinos a ' . MAIL_TO . '.', 500);

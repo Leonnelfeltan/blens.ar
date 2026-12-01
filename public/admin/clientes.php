@@ -7,7 +7,6 @@ session_start();
 header('X-Robots-Tag: noindex'); header('Cache-Control: no-store'); header('X-Frame-Options: DENY');
 if (empty($_SESSION['ok'])) { header('Location: ./'); exit; }
 $pdo = blens_db(); blens_migrar($pdo);
-$agN = agenda_pendientes($pdo);
 $consN = consultas_pendientes($pdo);
 $e = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 $tipoDe = fn(array $r): string => ((string)($r['tipo'] ?? 'video') === 'fotos') ? 'fotos' : 'video';
@@ -21,20 +20,24 @@ function privado(?string $rel): ?string {
     if (!is_dir(PRIV)) @mkdir(PRIV, 0750, true);
     return @rename(__DIR__ . '/../' . $rel, PRIV . '/' . basename($rel)) ? basename($rel) : throw new RuntimeException('No se pudo guardar en la carpeta privada (permisos de /var/www/blens-private).');
 }
-function loc_agenda_descripcion(array $l): string {
-    $lineas = [];
-    foreach ([
-        'Administrador' => 'administrador',
-        'Teléfono' => 'telefono_contacto',
-        'Horario acordado' => 'horario_acordado',
-        'Tipo de contenido' => 'tipo_contenido',
-        'Acceso' => 'acceso',
-        'Notas' => 'notas',
-    ] as $titulo => $campo) {
-        $v = trim((string)($l[$campo] ?? ''));
-        if ($v !== '') $lineas[] = $titulo . ': ' . $v;
-    }
-    return mb_substr(implode("\n", $lineas), 0, 4000);
+function txt_subir(): ?string {
+    if (empty($_FILES['archivo_txt']['name'])) return null;
+    $u = $_FILES['archivo_txt'];
+    if ($u['error'] !== UPLOAD_ERR_OK) throw new RuntimeException('No se pudo subir el archivo .txt (código ' . $u['error'] . ').');
+    if ($u['size'] > 1048576) throw new RuntimeException('El archivo .txt no puede superar 1 MB.');
+    $ext = strtolower(pathinfo((string)$u['name'], PATHINFO_EXTENSION));
+    if ($ext !== 'txt') throw new RuntimeException('El archivo tiene que ser .txt.');
+    if (!is_dir(PRIV)) @mkdir(PRIV, 0750, true);
+    $dest = 'txt_' . bin2hex(random_bytes(12)) . '.txt';
+    if (!move_uploaded_file($u['tmp_name'], PRIV . '/' . $dest)) throw new RuntimeException('No se pudo guardar el archivo .txt en la carpeta privada.');
+    @file_put_contents(PRIV . '/' . $dest . '.name', mb_substr(trim((string)$u['name']), 0, 200));
+    return $dest;
+}
+function txt_borrar(?string $nombre): void {
+    $nombre = basename((string)$nombre);
+    if ($nombre === '' || !str_starts_with($nombre, 'txt_')) return;
+    @unlink(PRIV . '/' . $nombre);
+    @unlink(PRIV . '/' . $nombre . '.name');
 }
 function registrar_trabajo_entrega(PDO $pdo, int $clienteId, int $entregaId, string $titulo, string $tipo, array $post = []): void {
     $q = $pdo->prepare('SELECT 1 FROM trabajos WHERE entrega_id=? LIMIT 1'); $q->execute([$entregaId]);
@@ -56,55 +59,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!hash_equals($_SESSION['t'], (string)($_POST['t'] ?? ''))) { http_response_code(400); exit('Sesión vencida. Recargá la página.'); }
     $a = $_POST['a'] ?? ''; $c = (int)($_POST['cid'] ?? 0);
     try {
-        if (($_POST['accion'] ?? '') === 'resolver_ajuste') {
-            $eid = (int)($_POST['id'] ?? 0);
-            if ($eid <= 0 || $c <= 0) throw new RuntimeException('Datos de entrega inválidos.');
-            $s = $pdo->prepare("SELECT id FROM entregas WHERE id=? AND cliente_id=? AND estado_cliente='ajuste'"); $s->execute([$eid, $c]);
-            if (!$s->fetch()) throw new RuntimeException('No hay un pedido de ajuste pendiente.');
-            $estado = 'pendiente';
-            $pdo->prepare("UPDATE entregas SET estado_cliente=COALESCE(?, 'pendiente'), comentario_cliente=NULL, comentario_fecha=NULL WHERE id=? AND cliente_id=? AND estado_cliente='ajuste'")->execute([$estado, $eid, $c]);
-            $_SESSION['flash'] = 'Ajuste marcado como resuelto.'; header("Location: clientes.php?c=$c"); exit;
-        }
-        if ($a === 'etapa') {
-            $n = (int)($_POST['etapa'] ?? 0);
-            if ($c <= 0 || !isset(PROYECTO_ETAPAS[$n])) throw new RuntimeException('Etapa inválida.');
-            $pdo->prepare('UPDATE clientes SET etapa_proyecto=? WHERE id=?')->execute([$n, $c]);
-            $_SESSION['flash'] = 'Etapa actualizada: ' . etapa_proyecto_txt($n) . '.';
-            header("Location: clientes.php?c=$c#tab-resumen"); exit;
-        }
-        if ($a === 'loc_estado') {
-            $lid = (int)($_POST['id'] ?? 0); $estado = (string)($_POST['estado'] ?? '');
-            if ($c <= 0 || $lid <= 0 || !isset(locaciones_estados()[$estado])) throw new RuntimeException('Datos de propiedad inválidos.');
-            $q = $pdo->prepare('SELECT id FROM cliente_locaciones WHERE id=? AND cliente_id=?'); $q->execute([$lid, $c]);
-            if (!$q->fetch()) throw new RuntimeException('Propiedad inexistente.');
-            $pdo->prepare('UPDATE cliente_locaciones SET estado=? WHERE id=? AND cliente_id=?')->execute([$estado, $lid, $c]);
-            $_SESSION['flash'] = 'Estado de la propiedad actualizado.'; header("Location: clientes.php?c=$c#locaciones"); exit;
-        }
-        if ($a === 'loc_agendar') {
-            $lid = (int)($_POST['id'] ?? 0);
-            if ($c <= 0 || $lid <= 0) throw new RuntimeException('Datos de propiedad inválidos.');
-            $q = $pdo->prepare('SELECT * FROM cliente_locaciones WHERE id=? AND cliente_id=?'); $q->execute([$lid, $c]); $loc = $q->fetch();
-            if (!$loc) throw new RuntimeException('Propiedad inexistente.');
-            $qc = $pdo->prepare('SELECT nombre,empresa FROM clientes WHERE id=?'); $qc->execute([$c]); $clAg = $qc->fetch() ?: [];
-            $clienteNom = trim((string)($clAg['empresa'] ?? '')) ?: trim((string)($clAg['nombre'] ?? '')) ?: 'Cliente';
-            $titulo = mb_substr('Rodaje: ' . trim((string)$loc['nombre']) . ' (' . $clienteNom . ')', 0, 160);
-            [$fecha, $hora] = locaciones_fecha_hora((string)$loc['horario_acordado']);
-            $fechaPost = (string)($_POST['fecha'] ?? ''); $horaPost = trim((string)($_POST['hora'] ?? ''));
-            if (fecha_ok($fechaPost)) $fecha = $fechaPost;
-            if ($horaPost !== '') { $h = DateTime::createFromFormat('H:i', $horaPost); if ($h && $h->format('H:i') === $horaPost) $hora = $horaPost; }
-            $dup = $pdo->prepare('SELECT id FROM agenda WHERE cliente_id=? AND titulo=? AND fecha=? LIMIT 1'); $dup->execute([$c, $titulo, $fecha]);
-            if (!$dup->fetch()) {
-                $pdo->prepare('INSERT INTO agenda (cliente_id,tipo,titulo,fecha,hora,lugar_nota,descripcion) VALUES (?,?,?,?,?,?,?)')
-                    ->execute([$c, 'rodaje', $titulo, $fecha, $hora !== '' ? $hora : null, mb_substr(trim((string)$loc['ubicacion']), 0, 255), loc_agenda_descripcion($loc)]);
-            }
-            $pdo->prepare("UPDATE cliente_locaciones SET estado='agendado' WHERE id=? AND cliente_id=?")->execute([$lid, $c]);
-            $_SESSION['flash'] = 'Rodaje agendado para el ' . date('d/m/Y', strtotime($fecha)) . ($hora !== '' ? ' a las ' . $e($hora) : '') . '.';
-            header("Location: clientes.php?c=$c#locaciones"); exit;
-        }
         if ($a === 'cliente') {
             $n = mb_substr(trim((string)($_POST['nombre'] ?? '')), 0, 80); $u = strtolower(trim((string)($_POST['usuario'] ?? '')));
             $tel = mb_substr(trim((string)($_POST['telefono'] ?? '')), 0, 30); $emp = mb_substr(trim((string)($_POST['empresa'] ?? '')), 0, 100);
-            $tar = fn($k) => ($_POST[$k] ?? '') === '' ? null : (int)preg_replace('/\D/', '', (string)$_POST[$k]); $tv = $tar('tarifa_video'); $tf = $tar('tarifa_foto'); $act = isset($_POST['activo']) ? 1 : 0; $gl = isset($_POST['gestion_locaciones']) ? 1 : 0; $k = (string)($_POST['clave'] ?? ''); $gen = '';
+            $tar = fn($k) => ($_POST[$k] ?? '') === '' ? null : (int)preg_replace('/\D/', '', (string)$_POST[$k]); $tv = $tar('tarifa_video'); $tf = $tar('tarifa_foto'); $abono = $tar('abono_mensual'); $act = isset($_POST['activo']) ? 1 : 0; $k = (string)($_POST['clave'] ?? ''); $gen = '';
             if ($n === '' || !preg_match('/^[a-z0-9._@-]{3,60}$/', $u)) throw new RuntimeException('Completá el nombre y un usuario de 3 a 60 caracteres (letras, números, punto, guion o @).');
             if ($k !== '' && mb_strlen($k) < 6) throw new RuntimeException('La clave tiene que tener al menos 6 caracteres.');
             $lg = up('logo', ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/webp' => 'webp'], 5 * 1048576); $lg = $lg ? logo_proc($lg) : null;
@@ -112,10 +70,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($c) { $q0 = $pdo->prepare('SELECT logo FROM clientes WHERE id=?'); $q0->execute([$c]); $oldLogo = $q0->fetchColumn() ?: null; }
             if (!$c) {
                 if ($k === '') { $k = blens_clave_nueva(); $gen = $k; }
-                $pdo->prepare('INSERT INTO clientes (nombre,empresa,usuario,clave_hash,telefono,activo,tarifa_video,tarifa_foto,cambiar_clave,clave_inicial_hasta,gestion_locaciones,logo,logo_web) VALUES (?,?,?,?,?,?,?,?,1,DATE_ADD(NOW(), INTERVAL 7 DAY),?,?,?)')->execute([$n, $emp, $u, password_hash($k, PASSWORD_DEFAULT), $tel, $act, $tv, $tf, $gl, $lg, $lw]);
+                $pdo->prepare('INSERT INTO clientes (nombre,empresa,usuario,clave_hash,telefono,activo,tarifa_video,tarifa_foto,abono_mensual,cambiar_clave,clave_inicial_hasta,logo,logo_web) VALUES (?,?,?,?,?,?,?,?,?,1,DATE_ADD(NOW(), INTERVAL 7 DAY),?,?)')->execute([$n, $emp, $u, password_hash($k, PASSWORD_DEFAULT), $tel, $act, $tv, $tf, $abono, $lg, $lw]);
                 $c = (int)$pdo->lastInsertId();
             } else {
-                $pdo->prepare('UPDATE clientes SET nombre=?,empresa=?,usuario=?,telefono=?,activo=?,tarifa_video=?,tarifa_foto=?,gestion_locaciones=?,logo=COALESCE(?,logo),logo_web=? WHERE id=?')->execute([$n, $emp, $u, $tel, $act, $tv, $tf, $gl, $lg, $lw, $c]);
+                $pdo->prepare('UPDATE clientes SET nombre=?,empresa=?,usuario=?,telefono=?,activo=?,tarifa_video=?,tarifa_foto=?,abono_mensual=?,logo=COALESCE(?,logo),logo_web=? WHERE id=?')->execute([$n, $emp, $u, $tel, $act, $tv, $tf, $abono, $lg, $lw, $c]);
                 if ($quitar && !$lg) $pdo->prepare('UPDATE clientes SET logo=NULL WHERE id=?')->execute([$c]);
                 if ($oldLogo && ($lg || $quitar)) rmlogo($oldLogo);
                 if ($k !== '') $pdo->prepare('UPDATE clientes SET clave_hash=?,cambiar_clave=1,clave_inicial_hasta=DATE_ADD(NOW(), INTERVAL 7 DAY) WHERE id=?')->execute([password_hash($k, PASSWORD_DEFAULT), $c]);
@@ -174,6 +132,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $old = null;
             if ($id) { $s = $pdo->prepare('SELECT * FROM entregas WHERE id=? AND cliente_id=?'); $s->execute([$id, $c]); $old = $s->fetch(); if (!$old) throw new RuntimeException('Entrega inexistente.'); }
+            $txt = txt_subir();
             $mp4 = null; $pos = null; $auto = null;
             if ($tipoEn === 'video') {
                 $detectado = blens_video_formato((string)($_FILES['mp4']['tmp_name'] ?? ''));
@@ -202,14 +161,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             if ($old) {
                 if ($tipoEn === 'fotos') {
-                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,preview=NULL,poster=NULL,proyecto_id=NULL,version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $id]);
+                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,preview=NULL,poster=NULL,proyecto_id=NULL,archivo_txt=COALESCE(?,archivo_txt),version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $txt, $id]);
                     blens_borrar_media_archivo($pdo, $old['preview']); blens_borrar_media_archivo($pdo, $old['poster']);
                 } else {
-                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,preview=COALESCE(?,preview),poster=COALESCE(?,poster),proyecto_id=?,version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $mp4, $pos, $pj, $id]);
+                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,preview=COALESCE(?,preview),poster=COALESCE(?,poster),proyecto_id=?,archivo_txt=COALESCE(?,archivo_txt),version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $mp4, $pos, $pj, $txt, $id]);
                     if ($mp4) blens_borrar_media_archivo($pdo, $old['preview']); if ($pos) blens_borrar_media_archivo($pdo, $old['poster']);
                 }
+                if ($txt) txt_borrar((string)($old['archivo_txt'] ?? ''));
             } else {
-                $pdo->prepare('INSERT INTO entregas (cliente_id,tipo,titulo,descripcion,link_hd,link_4k,preview,poster,proyecto_id) VALUES (?,?,?,?,?,?,?,?,?)')->execute([$c, $tipoEn, $t, $d, $hd, $k4, $mp4, $pos, $pj]);
+                $pdo->prepare('INSERT INTO entregas (cliente_id,tipo,titulo,descripcion,link_hd,link_4k,preview,poster,proyecto_id,archivo_txt) VALUES (?,?,?,?,?,?,?,?,?,?)')->execute([$c, $tipoEn, $t, $d, $hd, $k4, $mp4, $pos, $pj, $txt]);
             }
             $nid = $id ?: (int)$pdo->lastInsertId();
             if ($portadaDriveId !== '') { try { $pdo->prepare('UPDATE entregas SET portada_drive_id=? WHERE id=?')->execute([$portadaDriveId, $nid]); } catch (Throwable $x2) { error_log('[blens portada drive] ' . $x2->getMessage()); } }
@@ -225,40 +185,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 blens_despublicar_entrega_web($pdo, $nid);
                 $publicacion = ' Publicación web desactivada.';
             }
-            $pushTxt = '';
-            if (!$id) {
-                $pdo->prepare('UPDATE clientes SET etapa_proyecto=GREATEST(etapa_proyecto,4) WHERE id=?')->execute([$c]);
-                $push = blens_push_notify_detailed($pdo, 'cliente', $c, [
-                    'title' => 'Nuevo material en blens.ar',
-                    'body' => $t,
-                    'url' => '/portal/',
-                    'tag' => 'blens-entrega-' . $nid,
-                ]);
-                if ($push['intentados']) $pushTxt = ' Avisos push: ' . $push['enviados'] . '/' . $push['intentados'] . ' enviados.';
-            }
             $crearTrabajo = isset($_POST['crear_trabajo']);
             if ($crearTrabajo) registrar_trabajo_entrega($pdo, $c, $nid, $t, $tipoEn, $_POST);
-            if (!$id && $tipoEn === 'video' && ($d === '' || $tituloAuto) && trim((string)(blens_cfg()['ai_api_key'] ?? '')) !== '') {
-                try { lanzar_worker($nid, 'entrega'); } catch (Throwable $x2) { error_log('[blens clientes] ' . $x2->getMessage()); }
-            }
-            $_SESSION['flash'] = 'Entrega guardada.' . $publicacion . $pushTxt . ($crearTrabajo ? ' Trabajo registrado para cobro.' : ''); header("Location: clientes.php?c=$c" . ($id ? '' : "&avisar=$nid")); exit;
-        }
-        if ($a === 'ia_entrega') {
-            $eid = (int)($_POST['id'] ?? 0);
-            $s = $pdo->prepare("SELECT id FROM entregas WHERE id=? AND cliente_id=? AND tipo='video'"); $s->execute([$eid, $c]);
-            if (!$s->fetch()) throw new RuntimeException('Entrega de video inexistente.');
-            if (trim((string)(blens_cfg()['ai_api_key'] ?? '')) === '') throw new RuntimeException('Falta configurar la clave de IA.');
-            lanzar_worker($eid, 'entrega', true);
-            $_SESSION['flash'] = 'Generando título y copy con IA. Recargá en unos minutos.';
-            header("Location: clientes.php?c=$c&e=$eid"); exit;
-        }
-        if ($a === 'ia_entregas') {
-            if (trim((string)(blens_cfg()['ai_api_key'] ?? '')) === '') throw new RuntimeException('Falta configurar la clave de IA.');
-            $s = $pdo->prepare("SELECT id FROM entregas WHERE cliente_id=? AND tipo='video' AND (descripcion IS NULL OR descripcion='')"); $s->execute([$c]);
-            $ids = array_map('intval', $s->fetchAll(PDO::FETCH_COLUMN));
-            foreach ($ids as $eid) { try { lanzar_worker($eid, 'entrega'); } catch (Throwable $x2) { error_log('[blens clientes] ' . $x2->getMessage()); } }
-            $_SESSION['flash'] = $ids ? 'Generando textos con IA para ' . count($ids) . ' entrega(s). Recargá en unos minutos.' : 'No hay entregas sin copy.';
-            header("Location: clientes.php?c=$c"); exit;
+            $_SESSION['flash'] = 'Entrega guardada.' . $publicacion . ($crearTrabajo ? ' Trabajo registrado para cobro.' : ''); header("Location: clientes.php?c=$c" . ($id ? '' : "&avisar=$nid")); exit;
         }
         if ($a === 'importar_carpeta') {
             if (!$c) throw new RuntimeException('Elegí un cliente para importar las entregas.');
@@ -276,21 +205,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $nid = (int)$pdo->lastInsertId();
                 if (isset($_POST['crear_trabajo'])) registrar_trabajo_entrega($pdo, $c, $nid, $titulo, 'video', $_POST);
                 @file_put_contents(COLA . '/drive_' . $vid . '.name', $titulo);
-                blens_push_notify_detailed($pdo, 'cliente', $c, [
-                    'title' => 'Nuevo material en blens.ar',
-                    'body' => $titulo,
-                    'url' => '/portal/',
-                    'tag' => 'blens-entrega-' . $nid,
-                ]);
                 $n++;
             }
-            if ($n > 0) $pdo->prepare('UPDATE clientes SET etapa_proyecto=GREATEST(etapa_proyecto,4) WHERE id=?')->execute([$c]);
             $_SESSION['flash'] = 'Se importaron ' . $n . ' videos a las entregas.' . (isset($_POST['crear_trabajo']) ? ' Trabajos registrados para cobro.' : '');
             header("Location: clientes.php?c=$c"); exit;
         }
         if ($a === 'del_entrega') {
-            $s = $pdo->prepare('SELECT preview,poster FROM entregas WHERE id=? AND cliente_id=?'); $s->execute([(int)($_POST['id'] ?? 0), $c]);
-            if ($r = $s->fetch()) { blens_borrar_media_archivo($pdo, $r['preview']); blens_borrar_media_archivo($pdo, $r['poster']); $pdo->prepare('DELETE FROM entregas WHERE id=? AND cliente_id=?')->execute([(int)$_POST['id'], $c]); }
+            $s = $pdo->prepare('SELECT preview,poster,archivo_txt FROM entregas WHERE id=? AND cliente_id=?'); $s->execute([(int)($_POST['id'] ?? 0), $c]);
+            if ($r = $s->fetch()) { blens_borrar_media_archivo($pdo, $r['preview']); blens_borrar_media_archivo($pdo, $r['poster']); txt_borrar((string)($r['archivo_txt'] ?? '')); $pdo->prepare('DELETE FROM entregas WHERE id=? AND cliente_id=?')->execute([(int)$_POST['id'], $c]); }
             $_SESSION['flash'] = 'Entrega eliminada.'; header("Location: clientes.php?c=$c"); exit;
         }
     } catch (Throwable $x) {
@@ -298,35 +220,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         else $msg = $x->getMessage();
     }
 }
+if (isset($_GET['txt'])) {
+    $tid = (int)$_GET['txt']; $tc = (int)($_GET['c'] ?? 0);
+    $q = $pdo->prepare('SELECT titulo,archivo_txt FROM entregas WHERE id=? AND cliente_id=?'); $q->execute([$tid, $tc]); $tr = $q->fetch();
+    if ($tr && !empty($tr['archivo_txt'])) {
+        $abs = BLENS_ENTREGAS_DIR . '/' . basename((string)$tr['archivo_txt']);
+        if (is_file($abs) && strtolower(pathinfo($abs, PATHINFO_EXTENSION)) === 'txt') {
+            $orig = trim((string)@file_get_contents($abs . '.name')) ?: (blens_slug((string)$tr['titulo']) . '.txt');
+            session_write_close(); blens_stream_archivo($abs, 'text/plain; charset=utf-8', $orig); exit;
+        }
+    }
+    http_response_code(404); exit;
+}
 $vc = isset($_GET['c']) ? (int)$_GET['c'] : null; $ve = isset($_GET['e']) ? (int)$_GET['e'] : null; $T = $e($_SESSION['t']);
 $ft = (string)($_GET['ft'] ?? 'todos'); if (!in_array($ft, ['todos', 'video', 'fotos'], true)) $ft = 'todos';
-$list = $cli = $ent = null; $ents = []; $entsList = []; $locs = [];
+$list = $cli = $ent = null; $ents = []; $entsList = [];
 if ($vc === null) { $list = $pdo->query('SELECT c.*, (SELECT COUNT(*) FROM entregas x WHERE x.cliente_id = c.id) AS n FROM clientes c ORDER BY c.nombre')->fetchAll(); }
 else {
-    $cli = ['id' => 0, 'nombre' => '', 'empresa' => '', 'usuario' => '', 'telefono' => '', 'activo' => 1, 'logo' => null, 'logo_web' => 1, 'tarifa_video' => null, 'tarifa_foto' => null, 'gestion_locaciones' => 0, 'portal_visitas' => 0, 'portal_ultima_visita' => null, 'etapa_proyecto' => 1];
+    $cli = ['id' => 0, 'nombre' => '', 'empresa' => '', 'usuario' => '', 'telefono' => '', 'activo' => 1, 'logo' => null, 'logo_web' => 1, 'tarifa_video' => null, 'tarifa_foto' => null, 'abono_mensual' => null, 'portal_visitas' => 0, 'portal_ultima_visita' => null];
     if ($vc) { $s = $pdo->prepare('SELECT * FROM clientes WHERE id=?'); $s->execute([$vc]); $cli = $s->fetch() ?: $cli; }
     if ($cli['id']) {
         $mpCli = modo_prueba($pdo);
+        blens_sincronizar_abonos_mes($pdo, date('Y-m'));
         $sf = $pdo->prepare('SELECT * FROM trabajos WHERE cliente_id=? AND prueba=?'); $sf->execute([$cli['id'], $mpCli]); $trabajosCli = $sf->fetchAll();
         $cobCli = 0.0; $pendCli = 0.0; foreach ($trabajosCli as $tr) { $cobCli += fin_abonado($tr); $pendCli += fin_saldo($tr); }
         $fin = ['cob' => fin_num($cobCli), 'pend' => fin_num($pendCli)];
+        $abMes = date('Y-m'); $abonoMes = null;
+        foreach ($trabajosCli as $tr) if ((string)$tr['tipo'] === 'abono' && substr((string)$tr['fecha'], 0, 7) === $abMes) { $abonoMes = $tr; break; }
         $sr = $pdo->prepare('SELECT COUNT(*) FROM recibos WHERE cliente_id=? AND prueba=?'); $sr->execute([$cli['id'], $mpCli]); $nRec = (int)$sr->fetchColumn();
         $nomCli = trim((string)$cli['nombre']); $empCli = trim((string)$cli['empresa']);
         $sp = $pdo->prepare("SELECT DISTINCT p.* FROM presupuestos p LEFT JOIN trabajos t ON t.id=p.trabajo_id WHERE p.cliente_nombre=? OR (p.empresa<>'' AND p.empresa=?) OR t.cliente_id=? ORDER BY p.creado_en DESC LIMIT 5");
         $sp->execute([$nomCli, $empCli, $cli['id']]); $presus = $sp->fetchAll();
-        $sa = $pdo->prepare('SELECT * FROM agenda WHERE cliente_id=? ORDER BY fecha DESC, id DESC LIMIT 30');
-        $sa->execute([$cli['id']]); $agendaCli = $sa->fetchAll();
-        $hoy = date('Y-m-d');
-        $agendaFuturos = array_values(array_filter($agendaCli, fn($r) => (string)$r['fecha'] >= $hoy));
-        $agendaPasados = array_values(array_filter($agendaCli, fn($r) => (string)$r['fecha'] < $hoy));
         $s = $pdo->prepare('SELECT * FROM entregas WHERE cliente_id=? ORDER BY id DESC'); $s->execute([$cli['id']]); $ents = $s->fetchAll();
         $entsList = $ft === 'todos' ? $ents : array_values(array_filter($ents, fn($r) => $tipoDe($r) === $ft));
-        $sl = $pdo->prepare("SELECT * FROM cliente_locaciones WHERE cliente_id=? ORDER BY FIELD(estado,'pendiente','agendado','grabado'), id DESC"); $sl->execute([$cli['id']]); $locs = $sl->fetchAll();
         if ($ve !== null) { $ent = ['id' => 0, 'tipo' => 'video', 'titulo' => '', 'descripcion' => '', 'link_hd' => '', 'link_4k' => '', 'preview' => '', 'poster' => '', 'proyecto_id' => null, 'publicado_web' => 0, 'categoria' => 'reels'];
             foreach ($ents as $r) if ((int)$r['id'] === $ve) $ent = $r; }
     }
 }
-$verLoc = is_array($cli) && (!empty($cli['gestion_locaciones']) || (bool)$locs);
 $formCliente = function (bool $conBorrar = false) use ($e, $cli, $T): string {
     ob_start(); ?>
 <form class="f cli-form" method="post" enctype="multipart/form-data"><input type="hidden" name="a" value="cliente"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>">
@@ -337,11 +267,11 @@ $formCliente = function (bool $conBorrar = false) use ($e, $cli, $T): string {
 <label><span class="lbl">Clave <span class="opt">(opcional)</span> <?= $cli['id'] ? '(vacío = no cambiar)' : '(vacío = se genera una clave temporal fácil de dictar)' ?></span><input name="clave" type="text" autocomplete="off" placeholder="mínimo 6 caracteres"></label>
 <label><span class="lbl">Tarifa por video ($) <span class="opt">(opcional)</span></span><input name="tarifa_video" inputmode="numeric" value="<?= $e($cli['tarifa_video'] ?? '') ?>"></label>
 <label><span class="lbl">Tarifa por foto ($) <span class="opt">(opcional)</span></span><input name="tarifa_foto" inputmode="numeric" value="<?= $e($cli['tarifa_foto'] ?? '') ?>"></label>
+<label><span class="lbl">Abono mensual ($) <span class="opt">(opcional)</span></span><input name="abono_mensual" inputmode="numeric" value="<?= $e($cli['abono_mensual'] ?? '') ?>" placeholder="Cuota fija mensual"></label>
 <label class="full"><span class="lbl">Logo del cliente <span class="opt">(opcional)</span> (PNG, JPG o WebP; mejor con fondo transparente)</span><input type="file" name="logo" accept="image/png,image/jpeg,image/webp"></label>
 <?php if (!empty($cli['logo'])): ?><div class="full"><img class="clogo" loading="lazy" width="180" height="80" src="../media/logos/<?= $e($cli['logo']) ?>" alt=""><label class="chk"><input type="checkbox" name="quitar_logo">Quitar el logo actual <span class="opt">(opcional)</span></label></div><?php endif; ?>
 <label class="chk full"><input type="checkbox" name="logo_web" <?= !empty($cli['logo_web']) ? 'checked' : '' ?>>Mostrar el logo en la página principal <span class="opt">(opcional)</span></label>
 <label class="chk full"><input type="checkbox" name="activo" <?= $cli['activo'] ? 'checked' : '' ?>>Puede entrar al portal <span class="opt">(opcional)</span></label>
-<label class="chk full"><input type="checkbox" name="gestion_locaciones" <?= !empty($cli['gestion_locaciones']) ? 'checked' : '' ?>>Habilitar carga de propiedades / locaciones en su portal <span class="opt">(opcional)</span></label>
 <div class="row full"><button>Guardar cliente</button><a class="btn g" href="clientes.php">Volver</a></div></form>
 <?php if ($conBorrar): ?>
 <details class="del-cli"><summary>Eliminar cliente</summary>
@@ -350,7 +280,7 @@ $formCliente = function (bool $conBorrar = false) use ($e, $cli, $T): string {
 <?php endif; ?>
 <?php return ob_get_clean();
 };
-?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Clientes | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=35"></head><body>
+?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Clientes | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=37"></head><body>
 <svg class="sprite" aria-hidden="true"><symbol id="mark" viewBox="0 0 130 130"><polygon points="0,0 70,0 100,30 100,100 0,100" fill="#F5F1EA"/><polygon points="60,45 125,45 125,125 45,125 45,60" fill="#F5F1EA"/><polygon points="60,45 100,45 100,64 86,72 100,80 100,100 45,100 45,60" fill="#FF5A1F"/></symbol></svg>
 <?php require __DIR__ . '/nav.php'; ?>
 <?php if (isset($_GET['avisar']) && $cli && $cli['telefono']) { $s2 = $pdo->prepare('SELECT titulo FROM entregas WHERE id=? AND cliente_id=?'); $s2->execute([(int)$_GET['avisar'], $cli['id']]); if ($t2 = $s2->fetchColumn()) { $w = wa_url($cli['telefono'], 'Hola ' . explode(' ', trim($cli['nombre']))[0] . ', ya tenés una nueva entrega disponible en tu portal: «' . $t2 . '». Ingresá acá: ' . (blens_cfg()['sitio'] ?? 'https://blens.ar') . '/portal/'); if ($w) echo '<p class="ok">¿Avisamos al cliente? <a class="btn" href="' . $e($w) . '" target="_blank" rel="noopener">Enviar aviso por WhatsApp</a></p>'; } } ?>
@@ -411,12 +341,9 @@ $ps->execute([(int)$cli['id']]);
   <label><span class="lbl">Medio de pago</span><select name="medio_pago"><option value="">—</option><?= fin_opts(array_combine(array_keys(FIN_MEDIOS_PAGO), array_keys(FIN_MEDIOS_PAGO)), '') ?></select></label>
   <label><span class="lbl">Seña cobrada <span class="opt">(si es parcial)</span></span><input name="monto_senia" inputmode="numeric" placeholder="0"></label>
 </div>
+<label class="full"><span class="lbl">Archivo de texto <span class="opt">(opcional, .txt hasta 1 MB)</span><?= !empty($ent['archivo_txt']) ? ' · ya cargado; subí otro para reemplazarlo' : '' ?></span><input type="file" name="archivo_txt" accept=".txt,text/plain"></label>
 <label class="full chk"><input type="checkbox" name="crear_trabajo" checked data-crear-trabajo> Registrar también como trabajo a cobrar <span class="opt">(usa la tarifa del cliente y lo vincula a esta entrega)</span></label>
 <div class="row full"><button>Guardar</button><a class="btn g" href="?c=<?= (int)$cli['id'] ?>">Cancelar</a></div></form>
-<?php if ($tipoActual === 'video' && $ent['id'] && trim((string)(blens_cfg()['ai_api_key'] ?? '')) !== ''): ?>
-<div class="row"><form method="post"><input type="hidden" name="a" value="ia_entrega"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$ent['id'] ?>"><button class="g">Generar título y copy con IA</button></form></div>
-<p class="mut">La IA escucha el audio y genera un título y un copy listo para Instagram/TikTok. Reemplaza el título y la descripción actuales. Tarda unos minutos: recargá la página para ver el resultado.</p>
-<?php endif; ?>
 <?php if ($ent['id']): ?><h2>Eliminar entrega</h2><form method="post" class="row"><input type="hidden" name="a" value="del_entrega"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$ent['id'] ?>"><label class="chk"><input type="checkbox" required>Confirmo que quiero eliminarla <span class="req">* obligatorio</span></label><button class="r">Eliminar</button></form><?php endif; ?>
 
 <?php else: ?>
@@ -433,7 +360,6 @@ $waLinks = [
 ?>
 <nav class="tabs" id="cli-tabs" role="tablist" aria-label="Ficha del cliente">
   <a class="tab on" href="#tab-resumen" role="tab" aria-selected="true" aria-controls="tab-resumen">Resumen y Entregas</a>
-  <?php if ($verLoc): ?><a class="tab" href="#tab-locaciones" role="tab" aria-selected="false" aria-controls="tab-locaciones">Propiedades y Locaciones <b><?= count($locs) ?></b></a><?php endif; ?>
   <a class="tab" href="#tab-datos" role="tab" aria-selected="false" aria-controls="tab-datos">Datos y Tarifas</a>
   <a class="tab" href="#tab-historial" role="tab" aria-selected="false" aria-controls="tab-historial">Historial</a>
 </nav>
@@ -445,7 +371,8 @@ $waLinks = [
         <div><span>Pendiente</span><b class="<?= (float)$fin['pend'] > 0 ? 'warn' : '' ?>"><?= $e(peso((float)$fin['pend'])) ?></b></div>
         <div><span>Recibos</span><b><?= $nRec ?></b></div>
       </div>
-      <p class="mut">Modo prueba <?= $mpCli ? 'activo' : 'desactivado' ?> · Último acceso: <?= !empty($cli['portal_ultima_visita']) ? $e(date('d/m/Y H:i', strtotime((string)$cli['portal_ultima_visita']))) : 'Nunca ingresó' ?></p>
+      <form method="post" action="cobros.php" class="f cli-abono"><input type="hidden" name="a" value="abono_set"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="abono_mes" value="<?= $e($abMes) ?>"><label><span class="lbl">Abono mensual ($) <span class="opt">(cuota automática)</span></span><input name="abono_mensual" inputmode="numeric" value="<?= $e((string)(int)($cli['abono_mensual'] ?? 0)) ?>" placeholder="0"></label><div class="row"><button class="g">Guardar abono</button></div></form>
+      <p class="mut">Cuota de <?= $e($abMes) ?>: <span class="badge <?= $abonoMes && (string)$abonoMes['estado'] === 'cobrado' ? 'ok' : 'pend' ?>"><?= $abonoMes ? $e(fin_estado_txt($abonoMes)) : 'Sin cuota generada' ?></span> · Modo prueba <?= $mpCli ? 'activo' : 'desactivado' ?> · Último acceso: <?= !empty($cli['portal_ultima_visita']) ? $e(date('d/m/Y H:i', strtotime((string)$cli['portal_ultima_visita']))) : 'Nunca ingresó' ?></p>
     </section>
     <section class="c360-card">
       <div class="c360-actions">
@@ -460,16 +387,11 @@ $waLinks = [
         <form method="post"><input type="hidden" name="a" value="nueva_clave"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><button class="g">Regenerar clave</button></form>
       </div>
     </section>
-    <section class="c360-card stage-card">
-      <div class="stage-head"><span class="lbl">Etapa del proyecto</span><form method="post" class="stage-form"><input type="hidden" name="a" value="etapa"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><select name="etapa" aria-label="Etapa del proyecto"><?php foreach (PROYECTO_ETAPAS as $n => $label): ?><option value="<?= (int)$n ?>"<?= (int)$cli['etapa_proyecto'] === $n ? ' selected' : '' ?>><?= (int)$n ?> · <?= $e($label) ?></option><?php endforeach; ?></select><button class="g">Actualizar</button></form></div>
-      <?= etapa_track_html((int)$cli['etapa_proyecto']) ?>
-    </section>
   </div>
   <div class="lh2 ent-head">
     <h2>Entregas</h2>
     <div class="row">
       <button type="button" class="g" data-importar="#impe">Importar carpeta de Drive</button>
-      <?php if (trim((string)(blens_cfg()['ai_api_key'] ?? '')) !== ''): ?><form method="post"><input type="hidden" name="a" value="ia_entregas"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><button class="g">Generar textos con IA</button></form><?php endif; ?>
       <a class="btn" href="?c=<?= (int)$cli['id'] ?>&e=0">+ Nueva entrega</a>
     </div>
   </div>
@@ -491,47 +413,14 @@ $waLinks = [
   </dialog>
   <?php $nVidEnt = count(array_filter($ents, fn($r) => $tipoDe($r) === 'video')); $nFotEnt = count($ents) - $nVidEnt; ?>
   <div class="lf-filtros"><a class="lf-pill<?= $ft === 'todos' ? ' on' : '' ?>" href="?c=<?= (int)$cli['id'] ?>&ft=todos#tab-resumen">Todos <b><?= count($ents) ?></b></a><a class="lf-pill<?= $ft === 'video' ? ' on' : '' ?>" href="?c=<?= (int)$cli['id'] ?>&ft=video#tab-resumen">Videos <b><?= $nVidEnt ?></b></a><a class="lf-pill<?= $ft === 'fotos' ? ' on' : '' ?>" href="?c=<?= (int)$cli['id'] ?>&ft=fotos#tab-resumen">Fotos <b><?= $nFotEnt ?></b></a></div>
-  <table class="cards ent-table"><tr><th>Tipo</th><th>Título</th><th>Fecha</th><th>Estado</th><th>Acciones</th></tr>
-  <?php foreach ($entsList as $r): $est = (string)($r['estado_cliente'] ?? 'pendiente'); $com = trim((string)($r['comentario_cliente'] ?? '')); $ver = max(1, (int)($r['version_num'] ?? 1)); $txtEnt = 'Hola ' . $waNombre . ', te comparto la entrega «' . trim((string)$r['titulo']) . '» (v' . $ver . ') en tu portal de blens.ar: ' . wa_link_portal(); ?>
+  <table class="cards ent-table"><tr><th>Tipo</th><th>Título</th><th>Fecha</th><th>TXT</th><th>Acciones</th></tr>
+  <?php foreach ($entsList as $r): $ver = max(1, (int)($r['version_num'] ?? 1)); $txtEnt = 'Hola ' . $waNombre . ', te comparto la entrega «' . trim((string)$r['titulo']) . '» (v' . $ver . ') en tu portal de blens.ar: ' . wa_link_portal(); ?>
   <tr><td data-label="Tipo"><span class="b tipo-<?= $tipoDe($r) ?>"><?= $tipoDe($r) === 'fotos' ? 'FOTOS' : 'VIDEO' ?></span></td><td data-label="Título"><?= $e($r['titulo']) ?> <span class="ent-ver">v<?= $ver ?></span><?php if (!empty($r['publicado_web'])): ?><span class="badge ok">Web</span><?php endif; ?></td><td class="mut" data-label="Fecha"><?= $e(substr((string)$r['creado'], 0, 10)) ?></td>
-  <td data-label="Estado"><span class="c360-est"><?php if ($est === 'ajuste'): ?><span class="b adj" title="<?= $e($com) ?>">Pidió ajuste</span><?php elseif ($est === 'aprobado'): ?><span class="badge ok">Aprobado</span><?php else: ?><span class="badge pend">Pendiente</span><?php endif; ?></span>
-    <?php if ($est === 'ajuste'): ?><?php if ($com !== ''): ?><div class="mut ent-com" title="<?= $e($com) ?>"><?= $e(mb_substr($com, 0, 55)) ?></div><?php endif; ?><form method="post" class="resolver-f"><input type="hidden" name="accion" value="resolver_ajuste"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><button class="g">Marcar resuelto</button></form><?php endif; ?></td>
+  <td data-label="TXT"><?= !empty($r['archivo_txt']) ? '<a class="badge ok" href="?c=' . (int)$cli['id'] . '&amp;txt=' . (int)$r['id'] . '">Descargar</a>' : '<span class="mut">—</span>' ?></td>
     <td data-label="Acciones"><div class="ent-actions"><button type="button" class="g" data-copiar="<?= $e($txtEnt) ?>">Copiar mensaje WhatsApp</button><a class="btn g" href="?c=<?= (int)$cli['id'] ?>&e=<?= (int)$r['id'] ?>">Editar</a>
-<?php if ($tipoDe($r) === 'video' && trim((string)(blens_cfg()['ai_api_key'] ?? '')) !== ''): ?><form method="post" class="ia-f"><input type="hidden" name="a" value="ia_entrega"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><button class="g">IA</button></form><?php endif; ?><form method="post" class="del-f"><input type="hidden" name="a" value="del_entrega"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><button class="r" data-confirm="¿Borrar esta entrega?">Borrar</button></form></div></td></tr>
+<form method="post" class="del-f"><input type="hidden" name="a" value="del_entrega"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><button class="r" data-confirm="¿Borrar esta entrega?">Borrar</button></form></div></td></tr>
   <?php endforeach; if (!$entsList) echo '<tr><td colspan="5" class="mut">Sin entregas todavía.</td></tr>'; ?></table>
 </section>
-<?php if ($verLoc): ?>
-<section class="tab-panel" id="tab-locaciones" role="tabpanel" hidden>
-  <div id="locaciones" class="loc-admin-head"><h2>Propiedades y Locaciones</h2><p class="mut">Cargadas por el cliente desde su portal. Estado, Maps, WhatsApp y pase a agenda de rodajes.</p></div>
-  <div class="loc-grid">
-  <?php foreach ($locs as $l): $est = (string)$l['estado']; $adminNom = trim((string)$l['administrador']) !== '' ? trim((string)$l['administrador']) : 'encargado/a';
-    $waLoc = wa_link((string)$l['telefono_contacto'], 'Hola {administrador}, te escribo de blens.ar por el rodaje en {nombre}.', ['{administrador}' => $adminNom, '{nombre}' => trim((string)$l['nombre'])]);
-    [$fLoc, $hLoc] = locaciones_fecha_hora((string)$l['horario_acordado']); ?>
-  <article class="loc-card">
-    <div class="loc-head"><h3><?= $e($l['nombre']) ?></h3><span class="loc-badge <?= $e($est) ?>"><?= $e(locaciones_estados()[$est] ?? $est) ?></span></div>
-    <dl class="loc-meta">
-      <div><dt>Ubicación</dt><dd><?= $e($l['ubicacion']) ?></dd></div>
-      <?php if (trim((string)$l['acceso']) !== ''): ?><div><dt>Acceso</dt><dd><?= $e($l['acceso']) ?></dd></div><?php endif; ?>
-      <?php if (trim((string)$l['administrador']) !== ''): ?><div><dt>Administrador</dt><dd><?= $e($l['administrador']) ?></dd></div><?php endif; ?>
-      <?php if (trim((string)$l['telefono_contacto']) !== ''): ?><div><dt>Teléfono</dt><dd><?= $e($l['telefono_contacto']) ?></dd></div><?php endif; ?>
-      <?php if (trim((string)$l['horario_acordado']) !== ''): ?><div><dt>Horario acordado</dt><dd><?= $e($l['horario_acordado']) ?></dd></div><?php endif; ?>
-      <?php if (trim((string)$l['tipo_contenido']) !== ''): ?><div><dt>Tipo de contenido</dt><dd><?= $e($l['tipo_contenido']) ?></dd></div><?php endif; ?>
-      <?php if (trim((string)$l['notas']) !== ''): ?><div class="loc-notes"><dt>Notas</dt><dd><?= nl2br($e($l['notas'])) ?></dd></div><?php endif; ?>
-    </dl>
-    <div class="loc-actions">
-      <a class="btn g" href="<?= $e(locaciones_maps((string)$l['ubicacion'])) ?>" target="_blank" rel="noopener noreferrer">Maps ↗</a>
-      <?php if ($waLoc): ?><a class="btn g" href="<?= $e($waLoc) ?>" target="_blank" rel="noopener noreferrer">WhatsApp</a><?php endif; ?>
-    </div>
-    <form method="post" class="loc-estado-f"><input type="hidden" name="a" value="loc_estado"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$l['id'] ?>">
-      <label><span class="lbl">Estado</span><select name="estado" data-loc-estado><?php foreach (locaciones_estados() as $k => $label): ?><option value="<?= $e($k) ?>"<?= $est === $k ? ' selected' : '' ?>><?= $e($label) ?></option><?php endforeach; ?></select></label>
-      <button class="g" type="submit">Guardar</button>
-    </form>
-    <form method="post" class="loc-agendar-f"><input type="hidden" name="a" value="loc_agendar"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$l['id'] ?>"><input type="hidden" name="fecha" value="<?= $e($fLoc) ?>"><input type="hidden" name="hora" value="<?= $e($hLoc) ?>"><button type="submit">Agendar rodaje</button><span class="mut">Fecha estimada: <?= $e(date('d/m/Y', strtotime($fLoc))) ?><?= $hLoc !== '' ? ' · ' . $e($hLoc) : '' ?></span></form>
-  </article>
-  <?php endforeach; if (!$locs): ?><p class="mut">Este cliente todavía no cargó propiedades.</p><?php endif; ?>
-  </div>
-</section>
-<?php endif; ?>
 <section class="tab-panel" id="tab-datos" role="tabpanel" hidden>
   <?= $formCliente(true) ?>
 </section>
@@ -543,20 +432,9 @@ $waLinks = [
       <?php foreach ($presus as $r): ?><div class="c360-item"><span><a href="presupuesto_ver.php?id=<?= (int)$r['id'] ?>"><b><?= $e($r['numero'] ?: ('Presupuesto #' . (int)$r['id'])) ?></b></a><br><span class="mut"><?= $e(substr((string)$r['creado_en'], 0, 10)) ?></span></span><b><?= $e(peso((float)$r['total'])) ?></b></div><?php endforeach; if (!$presus) echo '<p class="mut">Sin presupuestos vinculados.</p>'; ?>
       </div>
     </section>
-    <section class="c360-card">
-      <h2>Agenda</h2>
-      <p class="lbl">Próximos</p>
-      <div class="c360-list">
-      <?php foreach ($agendaFuturos as $r): ?><div class="c360-item"><span><b><?= $e($r['titulo']) ?></b><br><span class="mut"><?= $e(date('d/m/Y', strtotime((string)$r['fecha']))) ?><?= !empty($r['hora']) ? ' · ' . $e(substr((string)$r['hora'], 0, 5)) : '' ?></span></span><span class="badge <?= $e($r['tipo']) ?>"><?= $e(AGENDA_TIPOS[$r['tipo']] ?? $r['tipo']) ?></span></div><?php endforeach; if (!$agendaFuturos) echo '<p class="mut">Sin eventos próximos.</p>'; ?>
-      </div>
-      <p class="lbl">Pasados</p>
-      <div class="c360-list">
-      <?php foreach ($agendaPasados as $r): ?><div class="c360-item"><span><b><?= $e($r['titulo']) ?></b><br><span class="mut"><?= $e(date('d/m/Y', strtotime((string)$r['fecha']))) ?><?= $r['completado'] ? ' · Completado' : '' ?></span></span><span class="badge <?= $e($r['tipo']) ?>"><?= $e(AGENDA_TIPOS[$r['tipo']] ?? $r['tipo']) ?></span></div><?php endforeach; if (!$agendaPasados) echo '<p class="mut">Sin eventos pasados.</p>'; ?>
-      </div>
-    </section>
   </div>
 </section>
 <?php else: ?>
 <?= $formCliente(false) ?>
 <?php endif; ?>
-<?php endif; ?><script src="admin.js?v=34"></script><script src="../assets/push.js?v=8"></script></body></html>
+<?php endif; ?><script src="admin.js?v=36"></script></body></html>

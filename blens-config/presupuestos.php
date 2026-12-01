@@ -185,14 +185,8 @@ function presu_aceptar_id(PDO $pdo, int $id): array {
     }
     $nombre = trim((string)($p['empresa'] ?? '')) ?: trim((string)($p['cliente_nombre'] ?? ''));
     $cuerpo = '¡Presupuesto aceptado! ' . $nombre . ' aprobó #' . $id . ' por ' . presu_money($total);
-    try {
-        blens_push_notify($pdo, 'admin', null, [
-            'title' => '¡Presupuesto aceptado!',
-            'body' => $cuerpo,
-            'url' => '/admin/presupuesto_ver.php?id=' . $id,
-            'tag' => 'blens-presu-' . $id,
-        ]);
-    } catch (Throwable $x) { error_log('[blens presupuestos push] ' . $x->getMessage()); }
+    try { blens_ntfy('¡Presupuesto aceptado!', $cuerpo, 'high'); }
+    catch (Throwable $x) { error_log('[blens presupuestos ntfy] ' . $x->getMessage()); }
     try {
         $base = rtrim((string)(blens_cfg()['sitio'] ?? 'https://blens.ar'), '/');
         $detalle = $cuerpo . (!empty($cliente['creado']) ? "\nAcceso nuevo: " . $cliente['usuario'] . ' · clave temporal: ' . $cliente['clave'] : '');

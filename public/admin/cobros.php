@@ -5,7 +5,8 @@ require __DIR__ . '/lib.php';
 session_start();
 header('X-Robots-Tag: noindex'); header('Cache-Control: no-store'); header('X-Frame-Options: DENY');
 if (empty($_SESSION['ok'])) { header('Location: ./'); exit; }
-$pdo = blens_db(); $agN = agenda_pendientes($pdo); $consN = consultas_pendientes($pdo); $e = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
+$_SESSION['t'] ??= bin2hex(random_bytes(16));
+$pdo = blens_db(); $consN = consultas_pendientes($pdo); $e = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 $T = $e($_SESSION['t']);
 $vc = isset($_GET['c']) ? (int)$_GET['c'] : (isset($_GET['cliente']) ? (int)$_GET['cliente'] : null);
 $tipoDe = fn(array $r): string => ((string)($r['tipo'] ?? 'video') === 'fotos') ? 'fotos' : 'video';
@@ -13,7 +14,8 @@ if (!$pdo->query("SHOW TABLES LIKE 'trabajos'")->fetch()) exit('Faltan las tabla
 if (!$pdo->query("SHOW TABLES LIKE 'ajustes'")->fetch()) exit('Falta actualizar la base. Recargá el admin para aplicar las migraciones automáticas.');
 if (!$pdo->query("SHOW COLUMNS FROM trabajos LIKE 'entrega_id'")->fetch()) exit('Falta actualizar la base. Recargá el admin para aplicar las migraciones automáticas.');
 $mp = modo_prueba($pdo);
-$ym = fin_mes_valido((string)($_GET['mes'] ?? ''));
+$ym = fin_mes_valido((string)($_GET['mes'] ?? $_POST['mes'] ?? ''));
+blens_sincronizar_abonos_mes($pdo, date('Y-m'));
 if (isset($_GET['csv'])) {
     $mov = fin_movimientos_mes($pdo, $ym);
     header('Content-Type: text/csv; charset=utf-8'); header('X-Content-Type-Options: nosniff');
@@ -24,6 +26,10 @@ if (isset($_GET['csv'])) {
     fclose($out); exit;
 }
 $fin = fin_resumen($pdo, $ym); $evo = fin_evolucion($pdo, 6, $ym); $pendGlobal = fin_pendientes($pdo);
+$abIni = $ym . '-01'; $abFin = date('Y-m-t', strtotime($abIni));
+$s = $pdo->prepare("SELECT c.id,c.empresa,c.nombre,c.abono_mensual,t.id AS abono_id,t.estado AS abono_estado,t.monto_unit AS abono_monto FROM clientes c LEFT JOIN (SELECT cliente_id,MAX(id) AS id FROM trabajos WHERE tipo='abono' AND prueba=? AND fecha BETWEEN ? AND ? GROUP BY cliente_id) x ON x.cliente_id=c.id LEFT JOIN trabajos t ON t.id=x.id WHERE c.abono_mensual>0 ORDER BY c.empresa,c.nombre");
+$s->execute([$mp, $abIni, $abFin]); $abonoRows = $s->fetchAll();
+$clientesTodos = $pdo->query('SELECT id,empresa,nombre FROM clientes ORDER BY empresa,nombre')->fetchAll();
 $MESES = [1 => 'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
 $mesTxt = ($MESES[(int)substr($ym, 5, 2)] ?? '') . ' ' . substr($ym, 0, 4);
 $ymPrev = date('Y-m', strtotime($ym . '-01 -1 month')); $ymNext = date('Y-m', strtotime($ym . '-01 +1 month'));
@@ -40,8 +46,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         if ($a === 'modo') { $pdo->prepare("INSERT INTO ajustes (clave,valor) VALUES ('modo_prueba',?) ON DUPLICATE KEY UPDATE valor=VALUES(valor)")->execute([$mp ? '0' : '1']); $_SESSION['flash'] = 'Modo prueba ' . ($mp ? 'desactivado: ahora lo que cargues se guarda de verdad.' : 'activado.'); header('Location: ' . ($c ? "cobros.php?c=$c" : 'cobros.php')); exit; }
         if ($a === 'borrar_pruebas') { $pdo->exec('DELETE FROM recibos WHERE prueba=1'); $pdo->exec('DELETE FROM trabajos WHERE prueba=1'); $pdo->exec('DELETE FROM gastos WHERE prueba=1'); $_SESSION['flash'] = 'Datos de prueba borrados (trabajos, recibos y gastos).'; header('Location: ' . ($c ? "cobros.php?c=$c" : 'cobros.php')); exit; }
+        if ($a === 'saldo') {
+            $sal = round((float)str_replace(',', '.', trim((string)($_POST['saldo_cuenta'] ?? '0'))), 2);
+            $tna = (float)str_replace(',', '.', trim((string)($_POST['tna_cuenta'] ?? '0')));
+            if ($tna < 0 || $tna > 100) throw new RuntimeException('La TNA tiene que estar entre 0 y 100.');
+            set_ajuste($pdo, 'saldo_cuenta', (string)$sal);
+            set_ajuste($pdo, 'tna_cuenta', (string)$tna);
+            set_ajuste($pdo, 'tna_ultima_fecha', date('Y-m-d'));
+            $_SESSION['flash'] = 'Saldo y TNA guardados.';
+            header('Location: cobros.php?mes=' . $ym . ($c ? '&c=' . $c : '') . '#finanzas'); exit;
+        }
+        if ($a === 'gasto_add' || $a === 'gasto') {
+            $con = mb_substr(trim((string)($_POST['concepto'] ?? '')), 0, 160);
+            $mon = round((float)str_replace(',', '.', trim((string)($_POST['monto'] ?? '0'))), 2);
+            $f = (string)($_POST['fecha'] ?? date('Y-m-d'));
+            $dx = DateTime::createFromFormat('Y-m-d', $f);
+            if (!$dx || $dx->format('Y-m-d') !== $f) throw new RuntimeException('Fecha inválida.');
+            if ($con === '') throw new RuntimeException('Escribí el concepto del gasto.');
+            if ($mon <= 0) throw new RuntimeException('El monto tiene que ser mayor a cero.');
+            $cat = fin_categoria((string)($_POST['categoria'] ?? 'Operativo'));
+            $comp = comprobante_subir();
+            $pdo->prepare('INSERT INTO gastos (fecha,concepto,categoria,monto,prueba,comprobante) VALUES (?,?,?,?,?,?)')->execute([$f, $con, $cat, $mon, $mp, $comp]);
+            if (isset($_POST['descontar'])) set_ajuste($pdo, 'saldo_cuenta', (string)max(0, saldo_cuenta($pdo) - $mon));
+            $_SESSION['flash'] = 'Gasto registrado.';
+            header('Location: cobros.php?mes=' . $ym . ($c ? '&c=' . $c : '') . '#finanzas'); exit;
+        }
+        if ($a === 'gasto_del' || $a === 'del_gasto') {
+            $gid = (int)($_POST['id'] ?? 0);
+            $s = $pdo->prepare('SELECT * FROM gastos WHERE id=?'); $s->execute([$gid]); $g = $s->fetch();
+            if ($g) {
+                $pdo->prepare('DELETE FROM gastos WHERE id=?')->execute([$gid]);
+                comprobante_borrar((string)($g['comprobante'] ?? ''));
+                if (isset($_POST['devolver'])) set_ajuste($pdo, 'saldo_cuenta', (string)(saldo_cuenta($pdo) + (float)$g['monto']));
+            }
+            $_SESSION['flash'] = 'Gasto eliminado.';
+            header('Location: cobros.php?mes=' . $ym . ($c ? '&c=' . $c : '') . '#finanzas'); exit;
+        }
         $s = $pdo->prepare('SELECT * FROM clientes WHERE id=?'); $s->execute([$c]); $cl = $s->fetch();
         if (!$cl) throw new RuntimeException('Cliente inexistente.');
+        if ($a === 'abono_set' || $a === 'abono_quitar') {
+            $m = fin_mes_valido((string)($_POST['abono_mes'] ?? $ym));
+            $ini = $m . '-01'; $fin = date('Y-m-t', strtotime($ini));
+            $monto = $a === 'abono_quitar' ? 0 : round((float)str_replace(',', '.', trim((string)($_POST['abono_mensual'] ?? '0'))), 2);
+            if ($monto < 0 || $monto > 100000000) throw new RuntimeException('El monto del abono no es válido.');
+            $pdo->prepare('UPDATE clientes SET abono_mensual=? WHERE id=?')->execute([$monto > 0 ? $monto : null, $c]);
+            if ($monto > 0) {
+                blens_sincronizar_abonos_mes($pdo, $m);
+                $pdo->prepare("UPDATE trabajos SET monto_unit=?, detalle=? WHERE cliente_id=? AND tipo='abono' AND prueba=? AND estado<>'cobrado' AND fecha BETWEEN ? AND ?")
+                    ->execute([$monto, 'Abono mensual ' . $m, $c, $mp, $ini, $fin]);
+                $_SESSION['flash'] = 'Abono mensual actualizado a ' . peso($monto) . '.';
+            } else {
+                $pdo->prepare("DELETE FROM trabajos WHERE cliente_id=? AND tipo='abono' AND prueba=? AND estado<>'cobrado' AND fecha BETWEEN ? AND ?")
+                    ->execute([$c, $mp, $ini, $fin]);
+                $_SESSION['flash'] = 'Abono mensual quitado. Las cuotas ya cobradas se conservan en el historial.';
+            }
+            header('Location: cobros.php?mes=' . $m . '#abonos'); exit;
+        }
+        if ($a === 'cargar_abono') {
+            $abono = (int)($cl['abono_mensual'] ?? 0);
+            if ($abono <= 0) throw new RuntimeException('Este cliente no tiene abono mensual configurado.');
+            $m = fin_mes_valido((string)($_POST['abono_mes'] ?? $ym));
+            $ini = $m . '-01'; $fin = date('Y-m-t', strtotime($ini));
+            $q = $pdo->prepare("SELECT COUNT(*) FROM trabajos WHERE cliente_id=? AND tipo='abono' AND prueba=? AND fecha BETWEEN ? AND ?");
+            $q->execute([$c, $mp, $ini, $fin]);
+            if ((int)$q->fetchColumn() > 0) throw new RuntimeException('La cuota de ese mes ya está cargada.');
+            $det = 'Abono ' . ($MESES[(int)substr($m, 5, 2)] ?? '') . ' ' . substr($m, 0, 4);
+            $pdo->prepare("INSERT INTO trabajos (cliente_id,fecha,tipo,detalle,cantidad,monto_unit,prueba,estado,unidad_negocio,monto_senia) VALUES (?,?, 'abono', ?, 1, ?, ?, 'pendiente', 'audiovisual', 0)")
+                ->execute([$c, $ini, $det, $abono, $mp]);
+            $_SESSION['flash'] = $det . ' cargado por ' . peso((float)$abono) . '.';
+            header("Location: cobros.php?c=$c"); exit;
+        }
         if ($a === 'trabajo') {
             $f = (string)($_POST['fecha'] ?? ''); if (!fecha_ok($f)) throw new RuntimeException('Fecha inválida.');
             $tipo = (string)($_POST['tipo'] ?? 'otro'); if (!isset(TIPOS[$tipo])) $tipo = 'otro';
@@ -114,23 +188,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $tid
             ]);
             $_SESSION['flash'] = 'Trabajo actualizado.';
-        } elseif ($a === 'cobrar') {
-            $ids = array_values(array_filter(array_map('intval', (array)($_POST['ids'] ?? []))));
-            if (!$ids) throw new RuntimeException('Elegí al menos un trabajo pendiente.');
-            $q = $pdo->prepare("SELECT * FROM trabajos WHERE cliente_id=? AND estado='pendiente' AND prueba=? AND id IN (" . implode(',', array_fill(0, count($ids), '?')) . ')'); $q->execute(array_merge([$c, $mp], $ids)); $rows = $q->fetchAll();
-            if (!$rows) throw new RuntimeException('Esos trabajos ya no están pendientes.');
-            $tot = 0.0; $ms = []; foreach ($rows as $r) { $tot += fin_saldo($r); $ms[mes($r['fecha'])] = 1; }
-            $tot = fin_num($tot);
-            if ($tot <= 0) throw new RuntimeException('Esos trabajos ya no tienen saldo pendiente.');
-            $_POST['estado_pago'] = 'cobrado'; $_POST['fecha_pago'] = (string)($_POST['fecha_pago'] ?? '') ?: date('Y-m-d');
-            $pago = fin_datos_pago_post($_POST, $tot);
-            $pdo->beginTransaction();
-            $pr = $mp; foreach ($rows as $r) if (!empty($r['prueba'])) $pr = 1;
-            $nq = $pdo->prepare('SELECT COALESCE(MAX(numero),0)+1 FROM recibos WHERE prueba=?'); $nq->execute([$pr]); $num = (int)$nq->fetchColumn();
-            $pdo->prepare('INSERT INTO recibos (cliente_id,periodo,total,medio,fecha,numero,prueba) VALUES (?,?,?,?,?,?,?)')->execute([$c, count($ms) === 1 ? array_key_first($ms) : 'Varios períodos', $tot, $pago['medio'], $pago['fecha_pago'], $num, $pr]); $rid = (int)$pdo->lastInsertId();
-            $up = $pdo->prepare("UPDATE trabajos SET estado='cobrado',medio=?,medio_pago=?,fecha_pago=?,monto_senia=?,recibo_id=? WHERE id=?");
-            foreach ($rows as $r) $up->execute([$pago['medio'], $pago['medio_pago'], $pago['fecha_pago'], fin_total($r), $rid, $r['id']]);
-            $pdo->commit(); header("Location: recibo.php?id=$rid"); exit;
         } elseif ($a === 'anular_recibo') {
             $rid = (int)($_POST['id'] ?? 0); $pdo->beginTransaction();
             $pdo->prepare("UPDATE trabajos SET estado='pendiente',medio=NULL,medio_pago=NULL,fecha_pago=NULL,monto_senia=0,recibo_id=NULL WHERE recibo_id=? AND cliente_id=?")->execute([$rid, $c]);
@@ -145,7 +202,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 $cl = null;
 if ($vc) { $s = $pdo->prepare('SELECT * FROM clientes WHERE id=?'); $s->execute([$vc]); $cl = $s->fetch() ?: null; }
-?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Cobros | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=35"></head><body>
+?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Cobros | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=37"></head><body>
 <svg class="sprite" aria-hidden="true"><symbol id="mark" viewBox="0 0 130 130"><polygon points="0,0 70,0 100,30 100,100 0,100" fill="#F5F1EA"/><polygon points="60,45 125,45 125,125 45,125 45,60" fill="#F5F1EA"/><polygon points="60,45 100,45 100,64 86,72 100,80 100,100 45,100 45,60" fill="#FF5A1F"/></symbol></svg>
 <?php require __DIR__ . '/nav.php'; ?>
 <?php if ($ok) echo '<p class="ok">' . $e($ok) . '</p>'; if ($err) echo '<p class="err">' . $e($err) . '</p>'; ?>
@@ -206,6 +263,56 @@ if ($vc) { $s = $pdo->prepare('SELECT * FROM clientes WHERE id=?'); $s->execute(
     </div>
     <?php endforeach; endif; ?>
   </div>
+  <div class="fin-pending" id="abonos">
+    <h2>Abonos mensuales</h2>
+    <p class="mut">Cuotas automáticas de <?= $e($mesTxt) ?>. Las pendientes se suman al total de Por cobrar.</p>
+    <div class="c360-list">
+    <?php foreach ($abonoRows as $r): $cobrada = (string)($r['abono_estado'] ?? '') === 'cobrado'; $tid = (int)($r['abono_id'] ?? 0); $estadoTxt = !$tid ? 'Sin cuota' : ($cobrada ? 'Cobrada' : 'Pendiente'); ?>
+      <div class="c360-item abono-item">
+        <span><b><?= $e($r['empresa'] ?: $r['nombre']) ?></b><br><span class="mut"><?= $e(peso((float)$r['abono_mensual'])) ?> / mes · <span class="badge <?= $cobrada ? 'ok' : 'pend' ?>"><?= $estadoTxt ?></span></span></span>
+        <span class="row abono-actions">
+          <?php if (!$cobrada && $tid): ?><form method="post" action="cobros.php"><input type="hidden" name="a" value="marcar_cobrado"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$r['id'] ?>"><input type="hidden" name="id" value="<?= $tid ?>"><input type="hidden" name="estado_pago" value="cobrado"><input type="hidden" name="medio_pago" value="Transferencia / MP"><input type="hidden" name="sumar_saldo" value="1"><button class="g">Marcar cobrado</button></form><?php endif; ?>
+          <form method="post" action="cobros.php" class="inline"><input type="hidden" name="a" value="abono_set"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$r['id'] ?>"><input type="hidden" name="abono_mes" value="<?= $e($ym) ?>"><input class="abono-monto" name="abono_mensual" inputmode="numeric" value="<?= $e((string)(int)$r['abono_mensual']) ?>" aria-label="Monto mensual"><button class="g">Guardar</button></form>
+          <form method="post" action="cobros.php"><input type="hidden" name="a" value="abono_quitar"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$r['id'] ?>"><input type="hidden" name="abono_mes" value="<?= $e($ym) ?>"><button class="r" data-confirm="¿Quitar el abono mensual de este cliente?">Quitar</button></form>
+        </span>
+      </div>
+    <?php endforeach; if (!$abonoRows) echo '<p class="mut">Todavía no hay clientes con abono mensual activo.</p>'; ?>
+    </div>
+    <form method="post" action="cobros.php" class="f abono-form"><input type="hidden" name="a" value="abono_set"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="abono_mes" value="<?= $e($ym) ?>">
+      <label><span class="lbl">Cliente</span><select name="cid" required><option value="">Elegí un cliente</option><?php foreach ($clientesTodos as $c): ?><option value="<?= (int)$c['id'] ?>"><?= $e($c['empresa'] ? $c['empresa'] . ' · ' . $c['nombre'] : $c['nombre']) ?></option><?php endforeach; ?></select></label>
+      <label><span class="lbl">Monto mensual ($)</span><input name="abono_mensual" inputmode="numeric" required placeholder="0"></label>
+      <div class="row full"><button>Guardar abono</button></div>
+    </form>
+  </div>
+</section>
+<section class="fin-panel" id="finanzas-cuenta">
+  <div class="dash-head"><div><h2>Cuenta y gastos</h2><span class="mut">Saldo disponible, TNA y gastos de <?= $e($mesTxt) ?></span></div></div>
+  <div class="fin-grid">
+    <div class="fin-box">
+      <h2>Saldo y rendimiento</h2>
+      <form method="post" action="cobros.php" class="f"><input type="hidden" name="a" value="saldo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="mes" value="<?= $e($ym) ?>">
+        <label><span class="lbl">Saldo en cuenta</span><input name="saldo_cuenta" inputmode="decimal" value="<?= $e(number_format(saldo_cuenta($pdo), 2, '.', '')) ?>"></label>
+        <label><span class="lbl">TNA anual (%)</span><input name="tna_cuenta" inputmode="decimal" value="<?= $e(rtrim(rtrim(number_format(tna_cuenta($pdo), 2, '.', ''), '0'), '.')) ?>"></label>
+        <div class="row full"><button>Guardar</button></div>
+      </form>
+    </div>
+    <div class="fin-box">
+      <h2>Gastos de <?= $e($mesTxt) ?></h2>
+      <p class="fin-line"><span>Total del mes</span><b><?= $e(peso(total_gastos_mes($pdo, $ym))) ?></b></p>
+      <div class="c360-list">
+      <?php foreach (gastos_mes($pdo, $ym) as $g): ?><div class="c360-item"><span><b><?= $e($g['concepto']) ?></b><br><span class="mut"><?= $e(date('d/m/Y', strtotime((string)$g['fecha']))) ?> · <?= $e($g['categoria']) ?></span></span><span class="row"><b><?= $e(peso((float)$g['monto'])) ?></b><form method="post" action="cobros.php"><input type="hidden" name="a" value="del_gasto"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="mes" value="<?= $e($ym) ?>"><input type="hidden" name="id" value="<?= (int)$g['id'] ?>"><button class="r" data-confirm="¿Eliminar este gasto?">×</button></form></span></div><?php endforeach; if (!gastos_mes($pdo, $ym)) echo '<p class="mut">Sin gastos cargados este mes.</p>'; ?>
+      </div>
+      <form method="post" action="cobros.php" enctype="multipart/form-data" class="f"><input type="hidden" name="a" value="gasto"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="mes" value="<?= $e($ym) ?>">
+        <label><span class="lbl">Concepto</span><input name="concepto" maxlength="160" required></label>
+        <label><span class="lbl">Monto</span><input name="monto" inputmode="decimal" required></label>
+        <label><span class="lbl">Fecha</span><input type="date" name="fecha" value="<?= date('Y-m-d') ?>" required></label>
+        <label><span class="lbl">Categoría</span><select name="categoria"><?php foreach (array_keys(FIN_CATEGORIAS_GASTO) as $cat): ?><option value="<?= $e($cat) ?>"><?= $e($cat) ?></option><?php endforeach; ?></select></label>
+        <label class="full"><span class="lbl">Comprobante <span class="opt">(opcional)</span></span><input type="file" name="comprobante" accept="image/*,application/pdf"></label>
+        <label class="full chk"><input type="checkbox" name="descontar"> Descontar del saldo en cuenta</label>
+        <div class="row full"><button>Registrar gasto</button></div>
+      </form>
+    </div>
+  </div>
 </section>
 <?php if (!$cl): $ql = $pdo->prepare("SELECT c.id,c.empresa,c.nombre, COALESCE(SUM(CASE WHEN t.estado='cobrado' THEN 0 ELSE GREATEST(t.cantidad*t.monto_unit-COALESCE(t.monto_senia,0),0) END),0) AS pend, COALESCE(SUM(CASE WHEN t.estado='cobrado' THEN t.cantidad*t.monto_unit ELSE LEAST(COALESCE(t.monto_senia,0),t.cantidad*t.monto_unit) END),0) AS cobrado, COUNT(t.id) AS ntrab FROM clientes c LEFT JOIN trabajos t ON t.cliente_id=c.id AND t.prueba=? GROUP BY c.id ORDER BY c.empresa,c.nombre"); $ql->execute([$mp]); $rows = $ql->fetchAll(); $tp = $tc = 0.0; ?>
 <h1>Cobros</h1><table class="cards"><tr><th>Cliente</th><th>Trabajos</th><th>Pendiente</th><th>Cobrado</th><th></th></tr>
@@ -217,11 +324,6 @@ $tipoOpts = function (string $sel = '') use ($cl): string {
     $op = fn(string $v, string $n, int $m) => '<option value="' . $v . '" data-m="' . $m . '"' . ($sel === $v ? ' selected' : '') . '>' . $n . '</option>';
     return $op('video', 'Video', (int)$cl['tarifa_video']) . $op('foto', 'Foto / Pack de fotos', (int)$cl['tarifa_foto']) . $op('otro', 'Otro', 0);
 };
-$det = [];
-$q = $pdo->prepare('SELECT en.id,en.titulo,en.creado,en.proyecto_id,en.tipo FROM entregas en WHERE en.cliente_id=? AND en.proyecto_id IS NULL AND NOT EXISTS (SELECT 1 FROM trabajos t WHERE t.entrega_id = en.id) ORDER BY en.id DESC'); $q->execute([$cl['id']]);
-foreach ($q as $x) $det[] = ['k' => 'entrega', 'id' => (int)$x['id'], 't' => $x['titulo'], 'f' => substr($x['creado'], 0, 10), 'tipo' => $tipoDe($x)];
-$q = $pdo->prepare("SELECT p.id,p.titulo,p.creado FROM proyectos p WHERE p.cliente_id=? AND p.categoria <> 'showreel' AND NOT EXISTS (SELECT 1 FROM trabajos t WHERE t.proyecto_id = p.id) AND NOT EXISTS (SELECT 1 FROM entregas en JOIN trabajos t ON t.entrega_id = en.id WHERE en.proyecto_id = p.id AND en.cliente_id = ?) ORDER BY p.id DESC"); $q->execute([$cl['id'], $cl['id']]);
-foreach ($q as $x) $det[] = ['k' => 'proyecto', 'id' => (int)$x['id'], 't' => $x['titulo'], 'f' => substr($x['creado'], 0, 10), 'tipo' => 'video'];
 $alias = ajuste($pdo, 'alias_cobro'); $cbu = ajuste($pdo, 'cbu_cobro');
 $s = $pdo->prepare('SELECT * FROM trabajos WHERE cliente_id=? AND prueba=? ORDER BY fecha DESC,id DESC LIMIT 150'); $s->execute([$cl['id'], $mp]); $movs = $s->fetchAll();
 $sk = $pdo->prepare('SELECT * FROM trabajos WHERE cliente_id=? AND prueba=?'); $sk->execute([$cl['id'], $mp]); $todos = $sk->fetchAll();
@@ -232,7 +334,7 @@ $resumen = resumen_cobro($cl, $pend, $tpend, $alias, $cbu);
 $waCli = trim((string)$cl['telefono']) !== '' ? wa_url((string)$cl['telefono'], $resumen) : null;
 ?>
 <?= !empty($cl['logo']) ? '<img class="clogo" loading="lazy" width="180" height="80" src="../media/logos/' . $e($cl['logo']) . '" alt="">' : '' ?>
-<div class="clh"><h1><?= $e($cl['empresa'] ? $cl['empresa'] . ' · ' . $cl['nombre'] : $cl['nombre']) ?></h1><div class="row"><a class="btn g" href="cobros.php">&larr; Todos</a><a class="btn g" href="clientes.php?c=<?= (int)$cl['id'] ?>">Datos y tarifas</a><button type="button" class="btn" data-toggle="#nuevo">+ Nuevo movimiento</button><button type="button" class="btn g" data-open-detalle="#cobrar-varios">Cobrar varios / Recibo</button></div></div>
+<div class="clh"><h1><?= $e($cl['empresa'] ? $cl['empresa'] . ' · ' . $cl['nombre'] : $cl['nombre']) ?></h1><div class="row"><a class="btn g" href="cobros.php">&larr; Todos</a><a class="btn g" href="clientes.php?c=<?= (int)$cl['id'] ?>">Datos y tarifas</a><button type="button" class="btn" data-toggle="#nuevo">+ Nuevo movimiento</button><?php if ((int)($cl['abono_mensual'] ?? 0) > 0): ?><a class="btn g" href="cobros.php?mes=<?= $e($ym) ?>#abonos">Gestionar abono</a><?php endif; ?></div></div>
 <div class="kpis">
   <div class="kpi"><span class="k">Cobrado real</span><b><?= $e(peso($tcob)) ?></b><span class="mut">histórico: señas + trabajos completos</span></div>
   <div class="kpi"><span class="k">Saldo pendiente</span><b class="<?= $tpend > 0 ? 'warn' : '' ?>"><?= $e(peso($tpend)) ?></b><span class="mut"><?= count($pend) ?> trabajo(s) con saldo</span></div>
@@ -250,21 +352,6 @@ $waCli = trim((string)$cl['telefono']) !== '' ? wa_url((string)$cl['telefono'], 
   </details>
   <?php if ($waCli): ?><details class="prev"><summary>Ver el mensaje que se va a mandar</summary><pre class="msj"><?= $e($resumen) ?></pre></details><?php endif; ?>
 </div>
-<?php if ($det): ?>
-<div class="det-aviso">
-  <div class="det-h"><span class="b">DETECTADOS</span><b><?= count($det) ?> pendiente(s) de registrar</b><span class="mut">Entregas y proyectos listos para cobrar</span></div>
-  <div class="det-items">
-  <?php foreach ($det as $x): $esFotos = $x['k'] === 'entrega' && $x['tipo'] === 'fotos'; $tipoSel = $esFotos ? 'foto' : 'video'; $montoSug = (float)($esFotos ? $cl['tarifa_foto'] : $cl['tarifa_video']); ?>
-    <form method="post" class="det-one"><input type="hidden" name="a" value="trabajo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cl['id'] ?>"><input type="hidden" name="fecha" value="<?= $e($x['f']) ?>"><input type="hidden" name="detalle" value="<?= $e($x['t']) ?>"><input type="hidden" name="cantidad" value="1"><input type="hidden" name="<?= $x['k'] === 'entrega' ? 'entrega_id' : 'proyecto_id' ?>" value="<?= (int)$x['id'] ?>"><input type="hidden" name="tipo" value="<?= $tipoSel ?>"><input type="hidden" name="monto" value="<?= $montoSug > 0 ? $e((string)$montoSug) : '0' ?>"><input type="hidden" name="estado" value="pendiente"><input type="hidden" name="estado_pago" value="pendiente"><input type="hidden" name="unidad_negocio" value="audiovisual">
-      <span class="b tipo-<?= $esFotos ? 'fotos' : ($x['k'] === 'entrega' ? 'video' : '') ?>"><?= $x['k'] === 'entrega' ? ($esFotos ? 'FOTOS' : 'VIDEO') : 'PROYECTO' ?></span>
-      <span class="det-txt"><b><?= $e($x['t']) ?></b><small class="mut"><?= $e(date('d/m/Y', strtotime($x['f']))) ?></small></span>
-      <?php if ($montoSug > 0): ?><button title="Registrar como trabajo pendiente">+ Registrar</button><?php endif; ?>
-      <button class="g" name="cero" value="1" formnovalidate title="Registrar en $0 (histórico)"><?= $montoSug > 0 ? '$0' : 'Registrar' ?></button>
-    </form>
-  <?php endforeach; ?>
-  </div>
-</div>
-<?php endif; ?>
 <details class="accd mov-form" id="nuevo">
 <summary>Nuevo movimiento</summary>
 <form class="f" method="post" enctype="multipart/form-data" data-fin-form><input type="hidden" name="a" value="cobro_rapido" data-mov-a><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cl['id'] ?>">
@@ -335,17 +422,6 @@ $waCli = trim((string)$cl['telefono']) !== '' ? wa_url((string)$cl['telefono'], 
 <?php endif; ?>
 <?php endforeach; ?>
 </div><?php endif; ?>
-<details class="accd" id="cobrar-varios"><summary>Cobrar varios y generar recibo</summary>
-<?php if (!$pend): ?><p class="mut">No hay trabajos pendientes.</p><?php else: ?>
-<form method="post"><input type="hidden" name="a" value="cobrar"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cl['id'] ?>">
-<p class="mut"><label class="chk"><input type="checkbox" id="todos" aria-label="Elegir todos"> Elegir todos los pendientes</label></p>
-<table class="cards"><tr><th></th><th>Fecha</th><th>Detalle</th><th>Saldo</th><th></th></tr>
-<?php foreach ($pend as $r): $sub = fin_saldo($r); ?><tr><td data-label=""><input class="sel" type="checkbox" name="ids[]" value="<?= (int)$r['id'] ?>"></td><td class="mut" data-label="Fecha"><?= $e(date('d/m/Y', strtotime($r['fecha']))) ?></td><td data-label="Detalle"><?php if ((string)$r['tipo'] === 'video' || (string)$r['tipo'] === 'foto'): ?><span class="b tipo-<?= (string)$r['tipo'] === 'foto' ? 'fotos' : 'video' ?>"><?= (string)$r['tipo'] === 'foto' ? 'FOTOS' : 'VIDEO' ?></span> <?php endif; ?><?= $e($r['detalle'] ?: TIPOS[$r['tipo']]) ?><br><span class="mut"><?= (int)$r['cantidad'] ?> × <?= $e(peso((float)$r['monto_unit'])) ?><?= fin_abonado($r) > 0 ? ' · abonado ' . $e(peso(fin_abonado($r))) : '' ?></span></td><td data-label="Saldo"><?= $e(peso($sub)) ?></td><td data-label=""><button class="g" form="fdel" name="id" value="<?= (int)$r['id'] ?>">Quitar</button></td></tr><?php endforeach; ?>
-<tr><th></th><th></th><th>Total pendiente</th><th><?= $e(peso($tpend)) ?></th><th></th></tr></table>
-<div class="f"><label><span class="lbl">Cómo pagó <span class="req">* obligatorio</span></span><select name="medio_pago"><?= fin_opts(array_combine(array_keys(FIN_MEDIOS_PAGO), array_keys(FIN_MEDIOS_PAGO)), 'Transferencia / MP') ?></select></label><label><span class="lbl">Fecha de pago <span class="req">* obligatorio</span></span><input type="date" name="fecha_pago" value="<?= date('Y-m-d') ?>" required></label>
-<p class="mut full">Tildá los trabajos que querés incluir. Si no tildás ninguno, el ticket incluye todos los pendientes.</p>
-<div class="row full"><button type="submit" formaction="ticket.php" formnovalidate>Armar ticket de cobro</button><button class="g">Marcar como cobrado y generar recibo</button></div></div></form><?php endif; ?>
-</details>
 <h2>Recibos</h2><table class="cards"><tr><th>N°</th><th>Fecha</th><th>Período</th><th>Total</th><th></th></tr>
 <?php foreach ($recs as $r): ?><tr><td data-label="N°"><?= $e(nro($r)) ?></td><td class="mut" data-label="Fecha"><?= $e(date('d/m/Y', strtotime($r['fecha']))) ?> · <?= $e(fin_medio('', (string)($r['medio'] ?? ''))) ?></td><td data-label="Período"><?= $e($r['periodo']) ?></td><td data-label="Total"><?= $e(peso((float)$r['total'])) ?></td><td data-label=""><a class="btn g" href="recibo.php?id=<?= (int)$r['id'] ?>">Ver / imprimir</a></td></tr><?php endforeach; if (!$recs) echo '<tr><td colspan="5" class="mut">Todavía no hay recibos.</td></tr>'; ?></table>
-<?php endif; ?><script src="admin.js?v=34"></script><script src="../assets/push.js?v=8"></script></body></html>
+<?php endif; ?><script src="admin.js?v=36"></script></body></html>

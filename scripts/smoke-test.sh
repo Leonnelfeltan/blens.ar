@@ -48,6 +48,7 @@ echo "== Smoke test blens.ar =="
 CANON="$(php -r '
 require $argv[1];
 $pdo = blens_db();
+blens_sincronizar_abonos_mes($pdo, date("Y-m"));
 $mode = (string)$pdo->query("SELECT @@SESSION.sql_mode")->fetchColumn();
 if (stripos($mode, "ONLY_FULL_GROUP_BY") === false) { fwrite(STDERR, "sql_mode sin ONLY_FULL_GROUP_BY\n"); exit(1); }
 $fin = fin_resumen($pdo, date("Y-m"));
@@ -87,9 +88,9 @@ echo "-- Admin --"
 check_route "/admin/" "admin-login"
 check_route "/admin/cobros.php" "admin-cobros" "$SID"
 check_route "/admin/clientes.php" "admin-clientes" "$SID"
-check_route "/admin/agenda.php" "admin-agenda" "$SID"
 check_route "/admin/consultas.php" "admin-consultas" "$SID"
 check_route "/admin/presupuestos.php" "admin-presupuestos" "$SID"
+check_route "/admin/proyectos.php" "admin-proyectos" "$SID"
 
 "${CURL[@]}" -H "Cookie: PHPSESSID=$SID" -o "$TMP/index.html" "$ORIGIN/admin/" >/dev/null
 "${CURL[@]}" -H "Cookie: PHPSESSID=$SID" -o "$TMP/cobros.html" "$ORIGIN/admin/cobros.php" >/dev/null
@@ -111,12 +112,11 @@ check_kpi() {
   printf '  OK  %-24s %s\n' "$label" "$value"
 }
 
-echo "-- KPIs index.php vs cobros.php --"
-check_kpi "index cobrado real" "$TMP/index.html" "Cobrado real" "${KPI[0]}"
+echo "-- Inicio y KPIs de cobros.php --"
+grep -q 'Cuotas por cobrar' "$TMP/index.html" || fail "index: falta el resumen de cuotas"
+grep -q 'Consultas sin responder' "$TMP/index.html" || fail "index: falta el resumen de consultas"
 check_kpi "cobros cobrado real" "$TMP/cobros.html" "Cobrado real" "${KPI[0]}"
-check_kpi "index saldos pendientes" "$TMP/index.html" "Por cobrar (saldos)" "${KPI[1]}"
 check_kpi "cobros saldos pendientes" "$TMP/cobros.html" "Por cobrar (Saldos pendientes)" "${KPI[1]}"
-check_kpi "index resultado neto" "$TMP/index.html" "Resultado Neto" "${KPI[2]}"
 check_kpi "cobros resultado neto" "$TMP/cobros.html" "Resultado Neto" "${KPI[2]}"
 
 echo "TODO EN VERDE"

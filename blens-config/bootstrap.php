@@ -114,6 +114,16 @@ function fin_estado_txt(array $r): string {
 function fin_sql_abonado(): string { return "CASE WHEN estado='cobrado' THEN cantidad*monto_unit ELSE LEAST(COALESCE(monto_senia,0),cantidad*monto_unit) END"; }
 function fin_sql_saldo(): string { return "CASE WHEN estado='cobrado' THEN 0 ELSE GREATEST(cantidad*monto_unit-COALESCE(monto_senia,0),0) END"; }
 function fin_mes_valido(string $ym): string { return preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $ym) ? $ym : date('Y-m'); }
+function blens_sincronizar_abonos_mes(PDO $pdo, string $ym): int {
+    $ym = fin_mes_valido($ym); $ini = $ym . '-01'; $fin = date('Y-m-t', strtotime($ini)); $mp = modo_prueba($pdo);
+    $s = $pdo->prepare("INSERT INTO trabajos (cliente_id,fecha,tipo,detalle,cantidad,monto_unit,prueba,estado,unidad_negocio,monto_senia)
+        SELECT c.id, ?, 'abono', CONCAT('Abono mensual ', ?), 1, c.abono_mensual, ?, 'pendiente', 'audiovisual', 0
+        FROM clientes c
+        WHERE c.abono_mensual > 0
+          AND NOT EXISTS (SELECT 1 FROM trabajos t WHERE t.cliente_id=c.id AND t.tipo='abono' AND t.prueba=? AND t.fecha BETWEEN ? AND ?)");
+    $s->execute([$ini, $ym, $mp, $mp, $ini, $fin]);
+    return $s->rowCount();
+}
 function fin_cobrado_mes(PDO $pdo, string $ym, ?int $clienteId = null): array {
     $where = ['t.prueba=?', "DATE_FORMAT(COALESCE(t.fecha_pago,t.fecha),'%Y-%m')=?"];
     $args = [modo_prueba($pdo), fin_mes_valido($ym)];
@@ -446,31 +456,15 @@ function blens_migrar(?PDO $p = null): void {
         $nuevas = [
             'portal_visitas'       => 'INT NOT NULL DEFAULT 0', // visitas al portal privado
             'portal_ultima_visita' => 'DATETIME NULL',       // última entrada al portal
-            'gestion_locaciones'   => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'abono_mensual'        => 'INT UNSIGNED NULL DEFAULT NULL', // cuota mensual del cliente
         ];
         foreach ($nuevas as $col => $def) blens_agregar_col($p, 'clientes', $col, $def);
-        try {
-            $sm = $p->prepare('SELECT valor FROM ajustes WHERE clave=?');
-            $sm->execute(['locaciones_flag_haene_v1']);
-            if (!$sm->fetchColumn()) {
-                $p->exec("UPDATE clientes SET gestion_locaciones=1 WHERE LOWER(nombre) LIKE '%haene%' OR LOWER(empresa) LIKE '%haene%' OR LOWER(nombre) LIKE '%castuariense%' OR LOWER(empresa) LIKE '%castuariense%'");
-                set_ajuste($p, 'locaciones_flag_haene_v1', '1');
-            }
-        } catch (Throwable $x) { error_log('[blens locaciones flag] ' . $x->getMessage()); }
-        // Feedback del cliente sobre las entregas del portal
         $colsE = blens_columnas($p, 'entregas');
         $nuevasE = [
-            'estado_cliente'     => "ENUM('pendiente','aprobado','ajuste') NOT NULL DEFAULT 'pendiente'",
-            'comentario_cliente' => 'TEXT NULL',
-            'comentario_fecha'   => 'DATETIME NULL',
-            'tipo'               => "VARCHAR(16) NOT NULL DEFAULT 'video'",
+            'tipo'        => "VARCHAR(16) NOT NULL DEFAULT 'video'",
+            'archivo_txt' => 'VARCHAR(255) NULL DEFAULT NULL',
         ];
         foreach ($nuevasE as $col => $def) blens_agregar_col($p, 'entregas', $col, $def);
-        if (isset($colsE['estado_cliente']) && (stripos($colsE['estado_cliente'], 'enum(') === false || stripos($colsE['estado_cliente'], "'aprobado'") === false)) {
-            $p->exec("UPDATE entregas SET estado_cliente='pendiente' WHERE estado_cliente NOT IN ('pendiente','aprobado','ajuste')");
-            $p->exec("ALTER TABLE entregas MODIFY COLUMN estado_cliente ENUM('pendiente','aprobado','ajuste') NOT NULL DEFAULT 'pendiente'");
-            blens_col_invalidate('entregas');
-        }
         if (blens_tabla_existe($p, 'consultas')) {
             blens_agregar_col($p, 'consultas', 'respondida', 'TINYINT(1) NOT NULL DEFAULT 0');
         }
@@ -489,23 +483,6 @@ function blens_migrar(?PDO $p = null): void {
             creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             INDEX g_fecha (fecha)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-        // Agenda de rodajes, entregas y reuniones
-        blens_crear_tabla($p, 'agenda', "CREATE TABLE IF NOT EXISTS agenda (
-            id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-            cliente_id INT UNSIGNED NULL,
-            tipo ENUM('rodaje','entrega','reunion') NOT NULL DEFAULT 'rodaje',
-            titulo VARCHAR(160) NOT NULL,
-            fecha DATE NOT NULL,
-            hora TIME NULL,
-            lugar_nota VARCHAR(255) NULL,
-            descripcion TEXT NULL,
-            completado TINYINT(1) NOT NULL DEFAULT 0,
-            creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            INDEX a_fecha (fecha, completado),
-            INDEX a_cliente (cliente_id),
-            CONSTRAINT fk_agenda_cliente FOREIGN KEY (cliente_id) REFERENCES clientes (id) ON DELETE SET NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-        blens_agregar_col($p, 'agenda', 'descripcion', 'TEXT NULL AFTER lugar_nota');
         // Presupuestos rápidos (items_json guarda las filas del detalle)
         blens_crear_tabla($p, 'presupuestos', "CREATE TABLE IF NOT EXISTS presupuestos (
             id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -555,39 +532,6 @@ function blens_migrar(?PDO $p = null): void {
             $p->exec("UPDATE presupuestos SET unidad_negocio='audiovisual' WHERE unidad_negocio IS NULL OR unidad_negocio=''");
             $p->exec("UPDATE presupuestos SET aceptado_en=creado_en WHERE estado='aceptado' AND aceptado_en IS NULL");
         }
-        blens_crear_tabla($p, 'push_subscriptions', "CREATE TABLE IF NOT EXISTS push_subscriptions (
-            id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-            tipo ENUM('admin','cliente') NOT NULL,
-            cliente_id INT NULL,
-            endpoint TEXT NOT NULL,
-            p256dh VARCHAR(255) NOT NULL,
-            auth VARCHAR(255) NOT NULL,
-            user_agent VARCHAR(255) NULL,
-            endpoint_hash CHAR(64) NOT NULL,
-            creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_push_endpoint (endpoint_hash),
-            INDEX idx_push_tipo_cliente (tipo, cliente_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-        blens_crear_tabla($p, 'cliente_locaciones', "CREATE TABLE IF NOT EXISTS cliente_locaciones (
-            id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-            cliente_id INT UNSIGNED NOT NULL,
-            nombre VARCHAR(160) NOT NULL,
-            ubicacion VARCHAR(255) NOT NULL,
-            acceso VARCHAR(160) NULL,
-            administrador VARCHAR(120) NULL,
-            telefono_contacto VARCHAR(50) NULL,
-            horario_acordado VARCHAR(120) NULL,
-            tipo_contenido VARCHAR(120) NULL,
-            notas TEXT NULL,
-            estado ENUM('pendiente','agendado','grabado') NOT NULL DEFAULT 'pendiente',
-            creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            actualizado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            INDEX idx_loc_cliente (cliente_id, id),
-            INDEX idx_loc_estado (estado),
-            CONSTRAINT fk_locaciones_cliente FOREIGN KEY (cliente_id) REFERENCES clientes (id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-        if (blens_tabla_existe($p, 'cliente_locaciones')) blens_agregar_col($p, 'cliente_locaciones', 'fecha_agendada', 'DATETIME NULL');
-        if (blens_tabla_existe($p, 'clientes')) blens_agregar_col($p, 'clientes', 'etapa_proyecto', 'TINYINT UNSIGNED NOT NULL DEFAULT 1');
         if (blens_tabla_existe($p, 'entregas')) {
             blens_agregar_col($p, 'entregas', 'version_num', 'SMALLINT UNSIGNED NOT NULL DEFAULT 1');
             blens_agregar_col($p, 'entregas', 'publicado_web', 'TINYINT(1) NOT NULL DEFAULT 0');
@@ -652,7 +596,6 @@ function blens_migrar(?PDO $p = null): void {
         blens_indice($p, 'entregas', 'idx_ent_cliente', 'cliente_id, id');
         blens_indice($p, 'entregas', 'idx_ent_proyecto', 'proyecto_id');
         blens_indice($p, 'entregas', 'idx_ent_publicada', 'publicado_web, creado');
-        blens_indice($p, 'entregas', 'idx_ent_estado_cliente', 'estado_cliente');
         blens_indice($p, 'clientes', 'idx_cli_activo', 'activo');
         blens_indice($p, 'clientes', 'idx_cli_usuario', 'usuario');
         blens_indice($p, 'trabajos', 'idx_trab_cliente_fecha', 'cliente_id, fecha');
@@ -669,22 +612,8 @@ function blens_db(): PDO {
     $p->exec("SET time_zone='-03:00'");
     return $p;
 }
-require_once __DIR__ . '/push.php';
 require_once __DIR__ . '/presupuestos.php';
 
-const PROYECTO_ETAPAS = [1 => 'Planificación', 2 => 'Rodaje / Desarrollo', 3 => 'Edición / Testing', 4 => 'Listo para aprobar', 5 => 'Entregado'];
-function etapa_proyecto(int $n): int { return isset(PROYECTO_ETAPAS[$n]) ? $n : 1; }
-function etapa_proyecto_txt(int $n): string { return PROYECTO_ETAPAS[etapa_proyecto($n)]; }
-function etapa_track_html(int $n): string {
-    $actual = etapa_proyecto($n);
-    $h = '<ol class="etapa-track">';
-    foreach (PROYECTO_ETAPAS as $k => $label) {
-        $clase = $k < $actual ? 'done' : ($k === $actual ? 'on' : '');
-        $actualAttr = $k === $actual ? ' aria-current="step"' : '';
-        $h .= '<li class="' . $clase . '"' . $actualAttr . '><span>' . (int)$k . '</span><b>' . htmlspecialchars($label, ENT_QUOTES, 'UTF-8') . '</b></li>';
-    }
-    return $h . '</ol>';
-}
 function blens_drive_url_valida(string $url, bool $requerirId = false): bool {
     $url = trim($url);
     if ($url === '') return true;
@@ -775,60 +704,4 @@ function blens_despublicar_entrega_web(PDO $pdo, int $entregaId): void {
     }
     $pdo->prepare('UPDATE proyectos SET entrega_id=NULL WHERE entrega_id=?')->execute([$entregaId]);
     $pdo->prepare('UPDATE entregas SET publicado_web=0 WHERE id=?')->execute([$entregaId]);
-}
-function locaciones_estados(): array {
-    return ['pendiente' => 'Pendiente', 'agendado' => 'Agendado', 'grabado' => 'Grabado'];
-}
-function locaciones_contenidos(): array {
-    return ['Reels' => 'Reels', 'Video tour' => 'Video tour', 'Fotos' => 'Fotos', 'Dron' => 'Dron'];
-}
-function locaciones_maps(string $texto): string {
-    $u = trim($texto);
-    if (preg_match('~^https?://~i', $u)) return $u;
-    return 'https://www.google.com/maps/search/?api=1&query=' . rawurlencode($u);
-}
-function locaciones_fecha_hora(string $texto): array {
-    $txt = mb_strtolower($texto, 'UTF-8'); $hoy = new DateTime('today');
-    $hora = '';
-    if (preg_match('/\b([01]?\d|2[0-3]):([0-5]\d)\b/', $txt, $m)) $hora = sprintf('%02d:%02d', (int)$m[1], (int)$m[2]);
-    elseif (preg_match('/\b(\d{1,2})\s*(a|p)\.?\s*m\.?\b/', $txt, $m)) {
-        $hh = (int)$m[1] % 12;
-        if ($m[2] === 'p') $hh += 12;
-        $hora = sprintf('%02d:00', $hh);
-    }
-    $fecha = null;
-    $crear = function (int $y, int $m, int $d) use ($hoy): ?DateTime {
-        if ($y < 100) $y += 2000;
-        $f = DateTime::createFromFormat('!Y-m-d', sprintf('%04d-%02d-%02d', $y, $m, $d));
-        $err = DateTime::getLastErrors();
-        if (!$f || ($err && ($err['warning_count'] || $err['error_count']))) return null;
-        while ($f < $hoy) $f->modify('+1 year');
-        return $f;
-    };
-    if (preg_match('/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/', $txt, $m)) $fecha = $crear((int)$m[1], (int)$m[2], (int)$m[3]);
-    elseif (preg_match('/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/', $txt, $m)) $fecha = $crear(isset($m[3]) && $m[3] !== '' ? (int)$m[3] : (int)$hoy->format('Y'), (int)$m[2], (int)$m[1]);
-    else {
-        $dias = ['lunes' => 1, 'martes' => 2, 'miercoles' => 3, 'miércoles' => 3, 'jueves' => 4, 'viernes' => 5, 'sabado' => 6, 'sábado' => 6, 'domingo' => 7];
-        foreach ($dias as $nombre => $n) {
-            if (!str_contains($txt, $nombre)) continue;
-            $diff = ($n - (int)$hoy->format('N') + 7) % 7;
-            if ($diff === 0) $diff = 7;
-            $fecha = (clone $hoy)->modify('+' . $diff . ' days');
-            break;
-        }
-    }
-    if (!$fecha) $fecha = (clone $hoy)->modify('+1 day');
-    return [$fecha->format('Y-m-d'), $hora];
-}
-function locaciones_push(PDO $pdo, int $clienteId, int $locId, string $nombre, string $accion): void {
-    try {
-        $q = $pdo->prepare('SELECT nombre,empresa FROM clientes WHERE id=?'); $q->execute([$clienteId]); $c = $q->fetch() ?: [];
-        $cliente = trim((string)($c['empresa'] ?? '')) ?: trim((string)($c['nombre'] ?? '')) ?: ('Cliente #' . $clienteId);
-        blens_push_notify($pdo, 'admin', null, [
-            'title' => ($accion === 'alta' ? 'Nueva propiedad · ' : 'Propiedad modificada · ') . $cliente,
-            'body' => $cliente . ' — ' . ($accion === 'alta' ? 'cargó una nueva propiedad: ' : 'modificó una propiedad: ') . $nombre . ' (#' . $locId . ')',
-            'url' => '/admin/clientes.php?c=' . $clienteId,
-            'tag' => 'blens-locacion-' . $locId . '-' . time(),
-        ]);
-    } catch (Throwable $x) { error_log('[blens locaciones push] ' . $x->getMessage()); }
 }

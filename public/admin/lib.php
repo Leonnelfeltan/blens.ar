@@ -113,12 +113,6 @@ function comprobante_boton(string $tipo, int $id): string {
     return '<a class="btn g cb" href="ver_comprobante.php?tipo=' . $tipo . '&amp;id=' . $id . '" target="_blank" rel="noopener">' . $svg . 'Ver comprobante</a>';
 }
 
-/* ---- Agenda de rodajes, entregas y reuniones ---- */
-const AGENDA_TIPOS = ['rodaje' => 'Rodaje', 'entrega' => 'Entrega', 'reunion' => 'Reunión'];
-function por_cobrar(PDO $pdo): float {
-    $s = $pdo->prepare("SELECT " . fin_sql_saldo() . " AS saldo FROM trabajos WHERE estado<>'cobrado' AND prueba=?");
-    $s->execute([modo_prueba($pdo)]); $t = 0.0; foreach ($s->fetchAll() as $r) $t += fin_saldo($r); return fin_num($t);
-}
 function cobros_pendientes(PDO $pdo): int {
     $s = $pdo->prepare("SELECT COUNT(*) FROM trabajos WHERE estado<>'cobrado' AND prueba=? AND (" . fin_sql_saldo() . ")>0");
     $s->execute([modo_prueba($pdo)]); return (int)$s->fetchColumn();
@@ -128,12 +122,6 @@ function consultas_pendientes(PDO $pdo): int {
         return (int)$pdo->query('SELECT COUNT(*) FROM consultas WHERE respondida=0')->fetchColumn();
     } catch (Throwable $x) { return 0; }
 }
-function agenda_pendientes(PDO $pdo): int {
-    try {
-        return (int)$pdo->query("SELECT COUNT(*) FROM agenda WHERE completado=0 AND fecha BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 3 DAY)")->fetchColumn();
-    } catch (Throwable $x) { return 0; }
-}
-
 const VIDEO_PX = 720; // lado corto del video final (720 = 720p)
 function procesar(string $rel): array {
     if (!function_exists('exec') || trim((string)@shell_exec('command -v ffmpeg')) === '') throw new RuntimeException('Falta ffmpeg en el servidor (sudo apt install ffmpeg).');
@@ -201,7 +189,6 @@ if (!function_exists('wa_link')) {
 function wa_url(string $tel, string $texto): ?string { $n = blens_wa_num($tel); return $n ? 'https://wa.me/' . $n . '?text=' . rawurlencode($texto) : null; }
 
 const TIPOS = ['video' => 'Video', 'foto' => 'Foto', 'otro' => 'Otro'];
-const MEDIOS = ['efectivo' => 'Efectivo', 'transferencia' => 'Transferencia', 'mercadopago' => 'Mercado Pago', 'otro' => 'Otro'];
 function fin_opts(array $opts, string $sel = ''): string {
     $out = '';
     foreach ($opts as $v => $n) {
