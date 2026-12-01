@@ -17,7 +17,7 @@ $link = presu_link($p);
 $tieneCobro = !empty($p['cobro_cliente_id']);
 $aceptado = (string)$p['estado'] === 'aceptado' || $tieneCobro;
 $vence = date('d/m/Y', strtotime((string)$p['creado_en'] . ' +' . (int)$p['validez_dias'] . ' days'));
-?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title><?= $e($p['numero']) ?> | Presupuesto blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=37"></head><body class="presu-print">
+?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title><?= $e($p['numero']) ?> | Presupuesto blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=38"></head><body class="presu-print">
 <div class="p-tools">
     <a class="btn g" href="presupuestos.php">&larr; Presupuestos</a>
     <button type="button" data-print>Imprimir / Guardar PDF</button>

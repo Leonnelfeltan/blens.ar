@@ -39,22 +39,44 @@ function txt_borrar(?string $nombre): void {
     @unlink(PRIV . '/' . $nombre);
     @unlink(PRIV . '/' . $nombre . '.name');
 }
-function registrar_trabajo_entrega(PDO $pdo, int $clienteId, int $entregaId, string $titulo, string $tipo, array $post = []): void {
-    $q = $pdo->prepare('SELECT 1 FROM trabajos WHERE entrega_id=? LIMIT 1'); $q->execute([$entregaId]);
-    if ($q->fetchColumn()) return;
-    $q = $pdo->prepare('SELECT tarifa_video,tarifa_foto FROM clientes WHERE id=?'); $q->execute([$clienteId]); $cl = $q->fetch();
-    if (!$cl) return;
+function registrar_trabajo_entrega(PDO $pdo, int $clienteId, int $entregaId, string $titulo, string $tipo, ?float $monto = null, array $post = []): void {
     $tipoTrabajo = $tipo === 'fotos' ? 'foto' : 'video';
-    $tarifa = $tipo === 'fotos' ? ($cl['tarifa_foto'] ?? 0) : ($cl['tarifa_video'] ?? 0);
-    $monto = round(max(0, (float)$tarifa), 2);
-    $detalle = mb_substr(trim($titulo), 0, 200); if ($detalle === '') $detalle = $tipo === 'fotos' ? 'Pack de fotos' : 'Video';
-    $pago = fin_datos_pago_post($post, $monto);
-    $unidad = fin_unidad((string)($post['unidad_negocio'] ?? 'audiovisual'));
-    $pdo->prepare('INSERT INTO trabajos (cliente_id,fecha,tipo,detalle,cantidad,monto_unit,prueba,estado,medio,fecha_pago,unidad_negocio,medio_pago,monto_senia,entrega_id) VALUES (?,?,?,?,1,?,?,?,?,?,?,?,?,?)')->execute([
-        $clienteId, date('Y-m-d'), $tipoTrabajo, $detalle, $monto, modo_prueba($pdo) ? 1 : 0, $pago['estado'], $pago['medio'], $pago['fecha_pago'],
-        $unidad, $pago['medio_pago'], $pago['abonado'], $entregaId,
+    $q = $pdo->prepare('SELECT * FROM trabajos WHERE entrega_id=? ORDER BY id DESC LIMIT 1'); $q->execute([$entregaId]); $tr = $q->fetch() ?: null;
+    if ($monto === null) {
+        if ($tr) $monto = fin_total($tr);
+        else {
+            $q = $pdo->prepare('SELECT tarifa_video,tarifa_foto FROM clientes WHERE id=?'); $q->execute([$clienteId]); $cl = $q->fetch();
+            if (!$cl) return;
+            $tarifa = $tipo === 'fotos' ? ($cl['tarifa_foto'] ?? 0) : ($cl['tarifa_video'] ?? 0);
+            $monto = round(max(0, (float)$tarifa), 2);
+        }
+    }
+    $monto = round(max(0, $monto), 2);
+    $detalle = mb_substr(trim($titulo), 0, 200);
+    if ($detalle === '') $detalle = mb_substr(trim((string)($post['descripcion'] ?? '')), 0, 200);
+    if ($detalle === '') $detalle = $tipo === 'fotos' ? 'Pack de fotos' : 'Video';
+    $unidad = fin_unidad((string)($post['unidad_negocio'] ?? ($tr['unidad_negocio'] ?? 'audiovisual')));
+    if (!$tr) {
+        $pago = fin_datos_pago_post($post, $monto);
+        $pdo->prepare('INSERT INTO trabajos (cliente_id,fecha,tipo,detalle,cantidad,monto_unit,prueba,estado,medio,fecha_pago,unidad_negocio,medio_pago,monto_senia,entrega_id) VALUES (?,?,?,?,1,?,?,?,?,?,?,?,?,?)')->execute([
+            $clienteId, date('Y-m-d'), $tipoTrabajo, $detalle, $monto, modo_prueba($pdo) ? 1 : 0, $pago['estado'], $pago['medio'], $pago['fecha_pago'],
+            $unidad, $pago['medio_pago'], $pago['abonado'], $entregaId,
+        ]);
+        return;
+    }
+    $estado = (string)$tr['estado'];
+    $senia = fin_num((float)($tr['monto_senia'] ?? 0));
+    $seniaPost = trim((string)($post['monto_senia'] ?? ''));
+    if ($seniaPost !== '') $senia = fin_num((float)str_replace(',', '.', $seniaPost));
+    if ($monto <= 0) { $estado = 'pendiente'; $senia = 0; }
+    elseif ($estado === 'cobrado' || $senia >= $monto) { $estado = 'cobrado'; $senia = $monto; }
+    elseif ($senia > 0) $estado = 'pendiente';
+    $fechaPago = $estado === 'cobrado' ? (string)(($tr['fecha_pago'] ?? '') ?: date('Y-m-d')) : null;
+    $pdo->prepare('UPDATE trabajos SET tipo=?,detalle=?,cantidad=1,monto_unit=?,estado=?,medio=?,medio_pago=?,fecha_pago=?,unidad_negocio=?,monto_senia=? WHERE id=?')->execute([
+        $tipoTrabajo, $detalle, $monto, $estado, $tr['medio'], $tr['medio_pago'], $fechaPago, $unidad, $senia, (int)$tr['id'],
     ]);
 }
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!hash_equals($_SESSION['t'], (string)($_POST['t'] ?? ''))) { http_response_code(400); exit('Sesión vencida. Recargá la página.'); }
     $a = $_POST['a'] ?? ''; $c = (int)($_POST['cid'] ?? 0);
@@ -111,6 +133,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $id = (int)($_POST['id'] ?? 0); $t = mb_substr(trim((string)($_POST['titulo'] ?? '')), 0, 120); $d = mb_substr(str_replace("\r\n", "\n", trim((string)($_POST['descripcion'] ?? ''))), 0, 4000); $tituloAuto = false;
             $tipoEn = (string)($_POST['tipo_entrega'] ?? 'video');
             if (!in_array($tipoEn, ['video', 'fotos'], true)) $tipoEn = 'video';
+            $precioRaw = trim((string)($_POST['precio'] ?? ''));
+            $precio = $precioRaw === '' ? null : round(max(0, (float)str_replace(',', '.', $precioRaw)), 2);
             $hd = trim((string)($_POST['link_hd'] ?? '')); $k4 = ''; $pj = (int)($_POST['proyecto_id'] ?? 0) ?: null;
             $portadaUrl = trim((string)($_POST['portada_url'] ?? '')); $portadaDriveId = '';
             $publicar = isset($_POST['publicar_web']); $webPj = (int)($_POST['web_proyecto_id'] ?? 0);
@@ -132,6 +156,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $old = null;
             if ($id) { $s = $pdo->prepare('SELECT * FROM entregas WHERE id=? AND cliente_id=?'); $s->execute([$id, $c]); $old = $s->fetch(); if (!$old) throw new RuntimeException('Entrega inexistente.'); }
+            if ($precio === null) {
+                if ($old && $old['precio'] !== null) $precio = round(max(0, (float)$old['precio']), 2);
+                else {
+                    $qt = $pdo->prepare('SELECT tarifa_video,tarifa_foto FROM clientes WHERE id=?'); $qt->execute([$c]); $ct = $qt->fetch() ?: [];
+                    $tarifa = $tipoEn === 'fotos' ? (int)($ct['tarifa_foto'] ?? 0) : (int)($ct['tarifa_video'] ?? 0);
+                    $precio = round(max(0, (float)$tarifa), 2);
+                }
+            }
             $txt = txt_subir();
             $mp4 = null; $pos = null; $auto = null;
             if ($tipoEn === 'video') {
@@ -161,15 +193,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             if ($old) {
                 if ($tipoEn === 'fotos') {
-                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,preview=NULL,poster=NULL,proyecto_id=NULL,archivo_txt=COALESCE(?,archivo_txt),version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $txt, $id]);
+                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,precio=?,preview=NULL,poster=NULL,proyecto_id=NULL,archivo_txt=COALESCE(?,archivo_txt),version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $precio, $txt, $id]);
                     blens_borrar_media_archivo($pdo, $old['preview']); blens_borrar_media_archivo($pdo, $old['poster']);
                 } else {
-                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,preview=COALESCE(?,preview),poster=COALESCE(?,poster),proyecto_id=?,archivo_txt=COALESCE(?,archivo_txt),version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $mp4, $pos, $pj, $txt, $id]);
+                    $pdo->prepare('UPDATE entregas SET tipo=?,titulo=?,descripcion=?,link_hd=?,link_4k=?,precio=?,preview=COALESCE(?,preview),poster=COALESCE(?,poster),proyecto_id=?,archivo_txt=COALESCE(?,archivo_txt),version_num=version_num+1 WHERE id=?')->execute([$tipoEn, $t, $d, $hd, $k4, $precio, $mp4, $pos, $pj, $txt, $id]);
                     if ($mp4) blens_borrar_media_archivo($pdo, $old['preview']); if ($pos) blens_borrar_media_archivo($pdo, $old['poster']);
                 }
                 if ($txt) txt_borrar((string)($old['archivo_txt'] ?? ''));
             } else {
-                $pdo->prepare('INSERT INTO entregas (cliente_id,tipo,titulo,descripcion,link_hd,link_4k,preview,poster,proyecto_id,archivo_txt) VALUES (?,?,?,?,?,?,?,?,?,?)')->execute([$c, $tipoEn, $t, $d, $hd, $k4, $mp4, $pos, $pj, $txt]);
+                $pdo->prepare('INSERT INTO entregas (cliente_id,tipo,titulo,descripcion,link_hd,link_4k,precio,preview,poster,proyecto_id,archivo_txt) VALUES (?,?,?,?,?,?,?,?,?,?,?)')->execute([$c, $tipoEn, $t, $d, $hd, $k4, $precio, $mp4, $pos, $pj, $txt]);
             }
             $nid = $id ?: (int)$pdo->lastInsertId();
             if ($portadaDriveId !== '') { try { $pdo->prepare('UPDATE entregas SET portada_drive_id=? WHERE id=?')->execute([$portadaDriveId, $nid]); } catch (Throwable $x2) { error_log('[blens portada drive] ' . $x2->getMessage()); } }
@@ -186,8 +218,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $publicacion = ' Publicación web desactivada.';
             }
             $crearTrabajo = isset($_POST['crear_trabajo']);
-            if ($crearTrabajo) registrar_trabajo_entrega($pdo, $c, $nid, $t, $tipoEn, $_POST);
-            $_SESSION['flash'] = 'Entrega guardada.' . $publicacion . ($crearTrabajo ? ' Trabajo registrado para cobro.' : ''); header("Location: clientes.php?c=$c" . ($id ? '' : "&avisar=$nid")); exit;
+            $ql = $pdo->prepare('SELECT 1 FROM trabajos WHERE entrega_id=? LIMIT 1'); $ql->execute([$nid]); $tieneTrabajo = (bool)$ql->fetchColumn();
+            if ($crearTrabajo || $tieneTrabajo) registrar_trabajo_entrega($pdo, $c, $nid, $t, $tipoEn, $precio, $_POST);
+            $_SESSION['flash'] = 'Entrega guardada.' . $publicacion . ($crearTrabajo || $tieneTrabajo ? ' Cobro sincronizado.' : ''); header("Location: clientes.php?c=$c" . ($id ? '' : "&avisar=$nid")); exit;
         }
         if ($a === 'importar_carpeta') {
             if (!$c) throw new RuntimeException('Elegí un cliente para importar las entregas.');
@@ -203,7 +236,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $titulo = mb_substr($titulo, 0, 120);
                 $ins->execute([$c, $titulo, '', 'https://drive.google.com/file/d/' . $vid . '/view', '']);
                 $nid = (int)$pdo->lastInsertId();
-                if (isset($_POST['crear_trabajo'])) registrar_trabajo_entrega($pdo, $c, $nid, $titulo, 'video', $_POST);
+                if (isset($_POST['crear_trabajo'])) registrar_trabajo_entrega($pdo, $c, $nid, $titulo, 'video', null, $_POST);
                 @file_put_contents(COLA . '/drive_' . $vid . '.name', $titulo);
                 $n++;
             }
@@ -253,7 +286,7 @@ else {
         $sp->execute([$nomCli, $empCli, $cli['id']]); $presus = $sp->fetchAll();
         $s = $pdo->prepare('SELECT * FROM entregas WHERE cliente_id=? ORDER BY id DESC'); $s->execute([$cli['id']]); $ents = $s->fetchAll();
         $entsList = $ft === 'todos' ? $ents : array_values(array_filter($ents, fn($r) => $tipoDe($r) === $ft));
-        if ($ve !== null) { $ent = ['id' => 0, 'tipo' => 'video', 'titulo' => '', 'descripcion' => '', 'link_hd' => '', 'link_4k' => '', 'preview' => '', 'poster' => '', 'proyecto_id' => null, 'publicado_web' => 0, 'categoria' => 'reels'];
+        if ($ve !== null) { $ent = ['id' => 0, 'tipo' => 'video', 'titulo' => '', 'descripcion' => '', 'link_hd' => '', 'link_4k' => '', 'precio' => null, 'preview' => '', 'poster' => '', 'proyecto_id' => null, 'publicado_web' => 0, 'categoria' => 'reels'];
             foreach ($ents as $r) if ((int)$r['id'] === $ve) $ent = $r; }
     }
 }
@@ -280,7 +313,7 @@ $formCliente = function (bool $conBorrar = false) use ($e, $cli, $T): string {
 <?php endif; ?>
 <?php return ob_get_clean();
 };
-?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Clientes | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=37"></head><body>
+?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Clientes | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=38"></head><body>
 <svg class="sprite" aria-hidden="true"><symbol id="mark" viewBox="0 0 130 130"><polygon points="0,0 70,0 100,30 100,100 0,100" fill="#F5F1EA"/><polygon points="60,45 125,45 125,125 45,125 45,60" fill="#F5F1EA"/><polygon points="60,45 100,45 100,64 86,72 100,80 100,100 45,100 45,60" fill="#FF5A1F"/></symbol></svg>
 <?php require __DIR__ . '/nav.php'; ?>
 <?php if (isset($_GET['avisar']) && $cli && $cli['telefono']) { $s2 = $pdo->prepare('SELECT titulo FROM entregas WHERE id=? AND cliente_id=?'); $s2->execute([(int)$_GET['avisar'], $cli['id']]); if ($t2 = $s2->fetchColumn()) { $w = wa_url($cli['telefono'], 'Hola ' . explode(' ', trim($cli['nombre']))[0] . ', ya tenés una nueva entrega disponible en tu portal: «' . $t2 . '». Ingresá acá: ' . (blens_cfg()['sitio'] ?? 'https://blens.ar') . '/portal/'); if ($w) echo '<p class="ok">¿Avisamos al cliente? <a class="btn" href="' . $e($w) . '" target="_blank" rel="noopener">Enviar aviso por WhatsApp</a></p>'; } } ?>
@@ -301,12 +334,18 @@ $wl = $acc['tel'] ? wa_url($acc['tel'], $txt) : null; ?>
 <?php foreach ($list as $r): ?><tr class="<?= $r['activo'] ? '' : 'off' ?>"><td data-label="Cliente"><?= !empty($r['logo']) ? '<img class="clogo" loading="lazy" width="180" height="80" src="../media/logos/' . $e($r['logo']) . '" alt="">' : '' ?><?= $e($r['empresa'] ?: $r['nombre']) ?><br><span class="mut"><?= $e($r['empresa'] ? $r['nombre'] : '') ?></span></td><td class="mut" data-label="Usuario"><?= $e($r['usuario']) ?></td><td data-label="Entregas"><?= (int)$r['n'] ?></td><td class="mut" data-label="Portal"><?= $e(portal_info($r)) ?></td><td data-label=""><a class="btn g" href="?c=<?= (int)$r['id'] ?>">Abrir</a></td></tr><?php endforeach; if (!$list) echo '<tr><td colspan="5" class="mut">Todavía no hay clientes.</td></tr>'; ?></table>
 
 <?php elseif ($ent !== null): ?>
-<?php $tipoActual = $tipoDe($ent); ?>
+<?php
+$tipoActual = $tipoDe($ent);
+$tarifaVideo = (int)($cli['tarifa_video'] ?? 0); $tarifaFoto = (int)($cli['tarifa_foto'] ?? 0);
+$precioAuto = $tipoActual === 'fotos' ? $tarifaFoto : $tarifaVideo;
+$precioActual = isset($ent['precio']) && $ent['precio'] !== null ? (float)$ent['precio'] : (float)$precioAuto;
+?>
 <h1><?= $e($cli['nombre']) ?> · <?= $ent['id'] ? 'Editar entrega' : 'Nueva entrega' ?></h1>
 <form class="f ent-form" method="post" enctype="multipart/form-data"><input type="hidden" name="a" value="entrega"><input type="hidden" name="nonce" value="<?= bin2hex(random_bytes(8)) ?>"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cli['id'] ?>"><input type="hidden" name="id" value="<?= (int)$ent['id'] ?>">
 <label class="full"><span class="lbl">Tipo de entrega</span><select name="tipo_entrega"><option value="video"<?= $tipoActual === 'video' ? ' selected' : '' ?>>Video</option><option value="fotos"<?= $tipoActual === 'fotos' ? ' selected' : '' ?>>Fotos (Pack de fotos)</option></select></label>
 <label class="full"><span class="lbl">Título <span class="opt">(opcional - lo completa la IA en videos o toma el nombre del archivo)</span></span><input name="titulo" value="<?= $e($ent['titulo']) ?>" maxlength="120"></label>
 <label class="full"><span class="lbl">Descripción / copy para redes <span class="opt">(opcional)</span> (se respetan saltos de línea y emojis)</span><textarea name="descripcion" rows="9" maxlength="4000"><?= $e($ent['descripcion']) ?></textarea></label>
+<label class="full"><span class="lbl">Precio / monto ($) <span class="opt">(se guarda en la entrega y en Cobros)</span></span><input name="precio" inputmode="numeric" value="<?= $e($precioActual ? (string)(int)$precioActual : '') ?>" data-precio-entrega data-tarifa-video="<?= $tarifaVideo ?>" data-tarifa-foto="<?= $tarifaFoto ?>" data-auto="<?= $precioAuto ?>" placeholder="Monto a cobrar"></label>
 <?php if (trim((string)$ent['descripcion']) !== ''): ?><div class="full"><button type="button" class="g" data-copiar="<?= $e(trim((string)$ent['titulo']) . "\n\n" . trim((string)$ent['descripcion'])) ?>">Copiar título y copy para redes</button></div><?php endif; ?>
 <label class="full f-link"><span class="lbl l-video">Link de Google Drive <span class="req">* obligatorio si no vinculás un proyecto</span> (público, en la mejor calidad)</span><span class="lbl l-fotos">Link de la carpeta o archivo de Google Drive <span class="req">* obligatorio</span> (público, con permisos de descarga)</span><input name="link_hd" value="<?= $e($ent['link_hd']) ?>" placeholder="https://drive.google.com/..."></label>
 <p class="mut full only-fotos">Pegá el link de la carpeta o de un archivo del pack. El cliente verá una tarjeta de galería y descargará las fotos directo desde Drive. No se sube nada al servidor ni se procesa video.</p>
@@ -437,4 +476,4 @@ $waLinks = [
 <?php else: ?>
 <?= $formCliente(false) ?>
 <?php endif; ?>
-<?php endif; ?><script src="admin.js?v=36"></script></body></html>
+<?php endif; ?><script src="admin.js?v=37"></script></body></html>

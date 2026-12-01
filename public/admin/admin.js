@@ -505,3 +505,17 @@ if (presuForm) {
   document.addEventListener('keydown', e => { if (e.key === 'Escape') cerrar(); });
   panel.addEventListener('click', e => { if (e.target.closest('a,button,form')) cerrar(); });
 })();
+
+(() => {
+  const precio = document.querySelector('[data-precio-entrega]');
+  if (!precio) return;
+  const tarifa = t => { const n = Number(precio.getAttribute(t === 'fotos' ? 'data-tarifa-foto' : 'data-tarifa-video')); return Number.isFinite(n) ? n : 0; };
+  const auto = (() => { const n = Number(precio.dataset.auto || precio.value); return Number.isFinite(n) ? n : 0; })();
+  let touched = precio.value.trim() !== '' && Number(precio.value) !== auto;
+  precio.addEventListener('input', () => { touched = true; });
+  document.querySelectorAll('input[name="tipo_entrega"]').forEach(r => r.addEventListener('change', () => {
+    if (touched) return;
+    const val = tarifa(r.value);
+    if (val > 0) precio.value = String(Math.round(val));
+  }));
+})();

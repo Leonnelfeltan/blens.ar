@@ -457,3 +457,13 @@ body.push-banner-on .push-toast{bottom:calc(162px + env(safe-area-inset-bottom,0
 
 /* ===== Propiedades y locaciones para rodaje ===== */
 @media(max-width:768px){@media(max-width:560px){[hidden]{display:none!important}
+
+.pend-edit{display:inline-block}
+.pend-edit>summary{cursor:pointer;color:var(--o);font-size:.78rem;font-weight:700;padding:.35rem .6rem;border:1px solid var(--l);border-radius:4px;background:transparent;list-style:none}
+.pend-edit>summary::-webkit-details-marker{display:none}
+.pend-edit[open]>summary{background:rgba(255,90,31,.1)}
+.pend-form{display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin-top:.45rem}
+.pend-form form{display:flex;gap:.4rem;align-items:center;margin:0}
+.pend-form input{width:9rem;padding:.35rem .5rem;font-size:.82rem;background:#14110F;border:1px solid var(--l);color:var(--t);border-radius:4px}
+.pend-form .btn,.pend-form button{padding:.35rem .65rem;font-size:.78rem}
+@media (max-width:640px){.pend-form,.pend-form form{width:100%}.pend-form input{flex:1;min-width:0;width:auto}}

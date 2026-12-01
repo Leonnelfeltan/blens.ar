@@ -463,6 +463,7 @@ function blens_migrar(?PDO $p = null): void {
         $nuevasE = [
             'tipo'        => "VARCHAR(16) NOT NULL DEFAULT 'video'",
             'archivo_txt' => 'VARCHAR(255) NULL DEFAULT NULL',
+            'precio'      => 'DECIMAL(12,2) NULL DEFAULT NULL',
         ];
         foreach ($nuevasE as $col => $def) blens_agregar_col($p, 'entregas', $col, $def);
         if (blens_tabla_existe($p, 'consultas')) {
@@ -536,6 +537,30 @@ function blens_migrar(?PDO $p = null): void {
             blens_agregar_col($p, 'entregas', 'version_num', 'SMALLINT UNSIGNED NOT NULL DEFAULT 1');
             blens_agregar_col($p, 'entregas', 'publicado_web', 'TINYINT(1) NOT NULL DEFAULT 0');
             blens_agregar_col($p, 'entregas', 'portada_drive_id', 'VARCHAR(64) NULL');
+            if (blens_tabla_existe($p, 'trabajos')) {
+                blens_agregar_col($p, 'trabajos', 'entrega_id', 'INT UNSIGNED NULL');
+                try {
+                    $linkFlag = $p->prepare('SELECT valor FROM ajustes WHERE clave=?');
+                    $linkFlag->execute(['blens_entrega_link_v1']);
+                    if (!$linkFlag->fetchColumn()) {
+                        $cand = $p->query("SELECT t.id,t.cliente_id,t.detalle FROM trabajos t WHERE t.entrega_id IS NULL AND t.tipo IN ('video','foto') AND TRIM(t.detalle)<>'' LIMIT 500");
+                        $cntT = $p->prepare('SELECT COUNT(*) FROM trabajos WHERE cliente_id=? AND entrega_id IS NULL AND LOWER(TRIM(detalle))=LOWER(TRIM(?))');
+                        $cntE = $p->prepare('SELECT COUNT(*) FROM entregas WHERE cliente_id=? AND LOWER(TRIM(titulo))=LOWER(TRIM(?))');
+                        $getId = $p->prepare('SELECT id FROM entregas WHERE cliente_id=? AND LOWER(TRIM(titulo))=LOWER(TRIM(?)) LIMIT 1');
+                        $updLink = $p->prepare('UPDATE trabajos SET entrega_id=? WHERE id=? AND entrega_id IS NULL');
+                        foreach ($cand as $row) {
+                            $cntT->execute([(int)$row['cliente_id'], (string)$row['detalle']]);
+                            $cntE->execute([(int)$row['cliente_id'], (string)$row['detalle']]);
+                            if ((int)$cntT->fetchColumn() !== 1 || (int)$cntE->fetchColumn() !== 1) continue;
+                            $getId->execute([(int)$row['cliente_id'], (string)$row['detalle']]);
+                            $eid = (int)$getId->fetchColumn();
+                            if ($eid > 0) $updLink->execute([$eid, (int)$row['id']]);
+                        }
+                        set_ajuste($p, 'blens_entrega_link_v1', '1');
+                    }
+                } catch (Throwable $x) { error_log('[blens entrega link] ' . $x->getMessage()); }
+                $p->exec('UPDATE entregas e SET e.precio=(SELECT t.cantidad*t.monto_unit FROM trabajos t WHERE t.entrega_id=e.id ORDER BY t.id DESC LIMIT 1) WHERE e.precio IS NULL AND EXISTS(SELECT 1 FROM trabajos t WHERE t.entrega_id=e.id)');
+            }
         }
         if (blens_tabla_existe($p, 'proyectos')) {
             foreach ([

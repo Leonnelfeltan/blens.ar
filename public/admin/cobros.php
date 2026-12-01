@@ -169,17 +169,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['flash'] = 'Datos de cobro guardados.';
         } elseif ($a === 'del_trabajo') {
             $tid = (int)($_POST['id'] ?? 0);
-            $s = $pdo->prepare('SELECT comprobante FROM trabajos WHERE id=? AND cliente_id=? AND recibo_id IS NULL AND prueba=?'); $s->execute([$tid, $c, $mp]); $comp = $s->fetchColumn();
+            $s = $pdo->prepare('SELECT comprobante,entrega_id FROM trabajos WHERE id=? AND cliente_id=? AND recibo_id IS NULL AND prueba=?'); $s->execute([$tid, $c, $mp]); $tr = $s->fetch();
             $pdo->prepare('DELETE FROM trabajos WHERE id=? AND cliente_id=? AND recibo_id IS NULL AND prueba=?')->execute([$tid, $c, $mp]);
-            if ($comp) comprobante_borrar((string)$comp);
+            if ($tr && !empty($tr['comprobante'])) comprobante_borrar((string)$tr['comprobante']);
+            if ($tr && !empty($tr['entrega_id'])) $pdo->prepare('UPDATE entregas SET precio=NULL WHERE id=? AND cliente_id=?')->execute([(int)$tr['entrega_id'], $c]);
             $_SESSION['flash'] = 'Trabajo quitado.';
         } elseif ($a === 'editar_trabajo') {
             $tid = (int)($_POST['id'] ?? 0);
             $s = $pdo->prepare('SELECT * FROM trabajos WHERE id=? AND cliente_id=? AND recibo_id IS NULL AND prueba=?'); $s->execute([$tid, $c, $mp]); $tr = $s->fetch();
             if (!$tr) throw new RuntimeException('Trabajo no encontrado.');
-            $pago = fin_datos_pago_post($_POST, fin_total($tr));
-            $pdo->prepare('UPDATE trabajos SET unidad_negocio=?, estado=?, medio=?, medio_pago=?, monto_senia=?, fecha_pago=? WHERE id=?')->execute([
-                fin_unidad((string)($_POST['unidad_negocio'] ?? '')),
+            $cant = max(1, (int)($_POST['cantidad'] ?? $tr['cantidad']));
+            $montoRaw = trim((string)($_POST['monto'] ?? ''));
+            if ($montoRaw !== '') {
+                $total = round(max(0, (float)str_replace(',', '.', $montoRaw)), 2);
+                $unit = round($total / $cant, 2);
+            } else {
+                $unit = round((float)$tr['monto_unit'], 2); $total = fin_num($unit * $cant);
+            }
+            if ($total <= 0) { $_POST['estado_pago'] = 'pendiente'; $_POST['monto_senia'] = '0'; }
+            $seniaPost = round(max(0, (float)str_replace(',', '.', trim((string)($_POST['monto_senia'] ?? '0')))), 2);
+            if ($total > 0 && (string)($_POST['estado_pago'] ?? '') === 'seniado' && $seniaPost >= $total) {
+                $_POST['estado_pago'] = 'cobrado'; $_POST['monto_senia'] = (string)$total;
+            }
+            $pago = fin_datos_pago_post($_POST, $total);
+            $pdo->prepare('UPDATE trabajos SET cantidad=?, monto_unit=?, unidad_negocio=?, estado=?, medio=?, medio_pago=?, monto_senia=?, fecha_pago=? WHERE id=?')->execute([
+                $cant,
+                $unit,
+                fin_unidad((string)($_POST['unidad_negocio'] ?? $tr['unidad_negocio'] ?? '')),
                 $pago['estado'],
                 $pago['estado'] === 'pendiente' ? null : $pago['medio'],
                 $pago['estado'] === 'pendiente' ? null : $pago['medio_pago'],
@@ -187,6 +203,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pago['estado'] === 'pendiente' ? null : $pago['fecha_pago'],
                 $tid
             ]);
+            if (!empty($tr['entrega_id'])) $pdo->prepare('UPDATE entregas SET precio=? WHERE id=? AND cliente_id=?')->execute([$total, (int)$tr['entrega_id'], $c]);
             $_SESSION['flash'] = 'Trabajo actualizado.';
         } elseif ($a === 'anular_recibo') {
             $rid = (int)($_POST['id'] ?? 0); $pdo->beginTransaction();
@@ -194,7 +211,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->prepare('DELETE FROM recibos WHERE id=? AND cliente_id=?')->execute([$rid, $c]); $pdo->commit();
             $_SESSION['flash'] = 'Recibo anulado: los trabajos volvieron a pendientes.';
         }
-        if (!$err) { header("Location: cobros.php?c=$c"); exit; }
+        $volver = in_array($a, ['editar_trabajo', 'del_trabajo'], true) ? 'cobros.php?mes=' . $ym . ($c ? '&c=' . $c : '') : "cobros.php?c=$c";
+        if (!$err) { header('Location: ' . $volver); exit; }
     } catch (Throwable $x) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         if ($x instanceof PDOException) { error_log('[blens cobros] ' . $x->getMessage()); $err = 'Error de base de datos.'; } else $err = $x->getMessage();
@@ -202,7 +220,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 $cl = null;
 if ($vc) { $s = $pdo->prepare('SELECT * FROM clientes WHERE id=?'); $s->execute([$vc]); $cl = $s->fetch() ?: null; }
-?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Cobros | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=37"></head><body>
+?><!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex"><title>Cobros | blens.ar</title><link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><meta name="theme-color" content="#0b0b0b"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="stylesheet" href="admin.css?v=38"></head><body>
 <svg class="sprite" aria-hidden="true"><symbol id="mark" viewBox="0 0 130 130"><polygon points="0,0 70,0 100,30 100,100 0,100" fill="#F5F1EA"/><polygon points="60,45 125,45 125,125 45,125 45,60" fill="#F5F1EA"/><polygon points="60,45 100,45 100,64 86,72 100,80 100,100 45,100 45,60" fill="#FF5A1F"/></symbol></svg>
 <?php require __DIR__ . '/nav.php'; ?>
 <?php if ($ok) echo '<p class="ok">' . $e($ok) . '</p>'; if ($err) echo '<p class="err">' . $e($err) . '</p>'; ?>
@@ -259,6 +277,12 @@ if ($vc) { $s = $pdo->prepare('SELECT * FROM clientes WHERE id=?'); $s->execute(
       <div class="pend-r"><b class="warn-t"><?= $e(peso($saldo)) ?></b>
         <?php if ($w): ?><a class="btn g" href="<?= $e($w) ?>" target="_blank" rel="noopener">Recordar saldo por WhatsApp</a><?php else: ?><span class="mut">Sin teléfono cargado</span><?php endif; ?>
         <form method="post"><input type="hidden" name="a" value="marcar_cobrado"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$r['cliente_id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><input type="hidden" name="estado_pago" value="cobrado"><input type="hidden" name="medio_pago" value="Transferencia / MP"><input type="hidden" name="sumar_saldo" value="1"><button>Marcar cobrado</button></form>
+        <?php if (empty($r['recibo_id'])): ?><details class="pend-edit"><summary>Editar</summary>
+          <div class="pend-form">
+            <form method="post" action="cobros.php"><input type="hidden" name="a" value="editar_trabajo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$r['cliente_id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><input type="hidden" name="mes" value="<?= $e($ym) ?>"><input type="hidden" name="estado_pago" value="<?= $e(fin_estado($r)) ?>"><input type="hidden" name="monto_senia" value="<?= $e(number_format(fin_abonado($r), 2, '.', '')) ?>"><input type="hidden" name="cantidad" value="<?= (int)$r['cantidad'] ?>"><input name="monto" inputmode="numeric" value="<?= $e(number_format(fin_total($r), 2, '.', '')) ?>" aria-label="Monto total"><button class="g">Guardar monto</button></form>
+            <form method="post" action="cobros.php"><input type="hidden" name="a" value="del_trabajo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$r['cliente_id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><input type="hidden" name="mes" value="<?= $e($ym) ?>"><button class="r" data-confirm="¿Eliminar este saldo pendiente?">Eliminar</button></form>
+          </div>
+        </details><?php endif; ?>
       </div>
     </div>
     <?php endforeach; endif; ?>
@@ -376,7 +400,7 @@ $waCli = trim((string)$cl['telefono']) !== '' ? wa_url((string)$cl['telefono'], 
 </details>
 <h2>Movimientos</h2>
 <?php if (!$movs): ?><p class="mut">Todavía no hay movimientos para este cliente.</p><?php else: ?>
-<form id="fdel" method="post"><input type="hidden" name="a" value="del_trabajo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cl['id'] ?>"></form>
+<form id="fdel" method="post"><input type="hidden" name="a" value="del_trabajo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cl['id'] ?>"><input type="hidden" name="mes" value="<?= $e($ym) ?>"></form>
 <div class="mvs">
 <?php foreach ($movs as $r): $sub = fin_total($r); $ab = fin_abonado($r); $saldo = fin_saldo($r); $est = fin_estado($r); $cob = $est === 'cobrado'; $ff = (string)($ab > 0 ? ($r['fecha_pago'] ?: $r['fecha']) : $r['fecha']); $mt = (string)$r['tipo']; $medio = fin_medio((string)($r['medio_pago'] ?? ''), (string)($r['medio'] ?? '')); ?>
 <div class="mv">
@@ -409,7 +433,8 @@ $waCli = trim((string)$cl['telefono']) !== '' ? wa_url((string)$cl['telefono'], 
 <details class="accd mv-edit" id="edit-<?= (int)$r['id'] ?>"><summary>Editar línea / estado / pago</summary>
   <form class="f" method="post" data-fin-form>
     <input type="hidden" name="a" value="editar_trabajo"><input type="hidden" name="t" value="<?= $T ?>"><input type="hidden" name="cid" value="<?= (int)$cl['id'] ?>"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>">
-    <input type="hidden" name="monto" data-fin-monto value="<?= (float)$r['cantidad'] * (float)$r['monto_unit'] ?>"><input type="hidden" name="cantidad" data-fin-cantidad value="<?= (int)$r['cantidad'] ?>">
+    <label><span class="lbl">Monto unitario ($)</span><input name="monto" data-fin-monto inputmode="numeric" value="<?= $e(number_format((float)$r['monto_unit'], 2, '.', '')) ?>"></label>
+    <input type="hidden" name="cantidad" data-fin-cantidad value="<?= (int)$r['cantidad'] ?>">
     <label><span class="lbl">Línea de negocio</span><select name="unidad_negocio"><?= fin_opts(FIN_UNIDADES, fin_unidad((string)($r['unidad_negocio'] ?? ''))) ?></select></label>
     <label><span class="lbl">Estado de pago</span><select name="estado_pago" data-fin-estado><?= fin_opts(FIN_ESTADOS_PAGO, $est) ?></select></label>
     <label data-fin-senia-wrap><span class="lbl">Seña cobrada <span class="opt">(solo si es parcial)</span></span><input name="monto_senia" data-fin-senia inputmode="numeric" value="<?= fin_num($ab) ?>"></label>
@@ -424,4 +449,4 @@ $waCli = trim((string)$cl['telefono']) !== '' ? wa_url((string)$cl['telefono'], 
 </div><?php endif; ?>
 <h2>Recibos</h2><table class="cards"><tr><th>N°</th><th>Fecha</th><th>Período</th><th>Total</th><th></th></tr>
 <?php foreach ($recs as $r): ?><tr><td data-label="N°"><?= $e(nro($r)) ?></td><td class="mut" data-label="Fecha"><?= $e(date('d/m/Y', strtotime($r['fecha']))) ?> · <?= $e(fin_medio('', (string)($r['medio'] ?? ''))) ?></td><td data-label="Período"><?= $e($r['periodo']) ?></td><td data-label="Total"><?= $e(peso((float)$r['total'])) ?></td><td data-label=""><a class="btn g" href="recibo.php?id=<?= (int)$r['id'] ?>">Ver / imprimir</a></td></tr><?php endforeach; if (!$recs) echo '<tr><td colspan="5" class="mut">Todavía no hay recibos.</td></tr>'; ?></table>
-<?php endif; ?><script src="admin.js?v=36"></script></body></html>
+<?php endif; ?><script src="admin.js?v=37"></script></body></html>
